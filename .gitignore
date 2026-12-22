@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.cache/
+*.log
+
+# made by scripts/setup.mjs
+public/ort-wasm/
+public/koharu/lama-manga.onnx
+
+# Microsoft's model: never commit it
+public/oneocr/model/
+*.onemodel
+
+# made by native/build.py
+native/engine/
+native/obj/
+__pycache__/

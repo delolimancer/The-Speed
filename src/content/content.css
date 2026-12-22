@@ -1,0 +1,144 @@
+/* On-page controls. Same sheet, ink and blue pencil as the popup. Everything lives under #lat-global-overlay: the id
+   outranks the sites' own rules, and `all: unset` drops what they put on buttons. */
+#lat-global-overlay {
+  --lat-sheet: #ffffff;
+  --lat-ink: #16191c;
+  --lat-ink-2: #56626b;
+  --lat-line: #d3dee4;
+  --lat-pencil: #a9d5e8;
+  --lat-blue: #0d699f;
+  --lat-wash: #e3f1f8;
+  --lat-red: #b62b26;
+  --lat-font: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+}
+#lat-global-overlay *, #lat-global-overlay *::before, #lat-global-overlay *::after { box-sizing: border-box; }
+#lat-global-overlay button { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; user-select: none; font: 600 13px/1 var(--lat-font); }
+#lat-global-overlay button:focus-visible { outline: 2px solid var(--lat-blue); outline-offset: 2px; }
+#lat-global-overlay button:disabled { cursor: default; }
+#lat-global-overlay svg { display: block; flex: none; }
+
+@keyframes lat-spin { to { transform: rotate(360deg); } }
+@keyframes lat-stroke { from { background-position: 0 100%; } to { background-position: 16px 100%; } }
+
+/* The tab on a picture: one strip of paper, a word per action. */
+.lat-translate-control,
+[data-lat-translate-control] {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 999999;
+  display: flex;
+  height: 32px;
+  color: #16191c;
+  background: #ffffff;
+  border: 1.5px solid #16191c;
+  border-radius: 4px;
+  box-shadow: 0 1px 6px rgba(22, 25, 28, .28);
+  pointer-events: auto;
+}
+#lat-global-overlay [data-lat-translate-control] button { height: 29px; min-width: 30px; padding: 0 10px; border-radius: 2px; }
+#lat-global-overlay [data-lat-translate-control] button + button,
+#lat-global-overlay .lat-finished-actions { border-left: 1px solid var(--lat-line); }
+#lat-global-overlay [data-lat-translate-control] button:hover:not(:disabled) { background: var(--lat-wash); }
+#lat-global-overlay .lat-icon-btn { padding: 0 7px; }
+.lat-finished-actions { display: flex; }
+/* Work under way: a pencil line runs along the bottom of the tab. */
+#lat-global-overlay .lat-working {
+  color: var(--lat-blue);
+  background: repeating-linear-gradient(90deg, var(--lat-blue) 0 10px, transparent 10px 16px) 0 100% / 200% 2px no-repeat;
+  animation: lat-stroke .5s linear infinite;
+}
+#lat-global-overlay [data-lat-translate-failed='true'] { background: var(--lat-red); color: #fff; }
+
+/* Choosing a part of the screen */
+#lat-global-overlay.lat-capture-hidden, #lat-global-overlay.lat-capture-hidden * { visibility: hidden !important; }
+.lat-snipper-backdrop { position: fixed; inset: 0; z-index: 2147483646; cursor: crosshair; background: rgba(22, 25, 28, .38); user-select: none; touch-action: none; }
+.lat-snipper-hint {
+  position: fixed; top: 20px; left: 50%; transform: translateX(-50%); padding: 10px 16px; border-radius: 4px; pointer-events: none;
+  background: #ffffff; color: #16191c; border: 1.5px solid #16191c; font: 14px/1.3 'Segoe UI', system-ui, sans-serif;
+}
+.lat-snipper-selection { position: fixed; border: 1.5px solid #ffffff; outline: 1.5px solid #0d699f; background: rgba(169, 213, 232, .25); pointer-events: none; }
+.lat-crop-overlay { position: fixed; z-index: 99999; border: 2px solid #16191c; cursor: move; touch-action: none; user-select: none; }
+.lat-crop-editable { border: 2px dashed #0d699f; background: rgba(169, 213, 232, .18); outline: 1px solid rgba(255, 255, 255, .8); }
+.lat-crop-frozen { background: transparent; box-shadow: 0 3px 16px rgba(22, 25, 28, .32); }
+.lat-crop-overlay-img { display: block; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
+.lat-crop-toolbar { position: absolute; right: -2px; bottom: calc(100% + 4px); z-index: 2; display: flex; background: #ffffff; color: #16191c; border: 1.5px solid #16191c; border-radius: 4px; cursor: default; }
+.lat-crop-toolbar-inside { top: 4px; right: 4px; bottom: auto; }
+#lat-global-overlay .lat-crop-toolbar button { height: 30px; padding: 0 10px; border-radius: 2px; }
+#lat-global-overlay .lat-crop-toolbar button + button { border-left: 1px solid var(--lat-line); }
+#lat-global-overlay .lat-crop-toolbar button:hover { background: var(--lat-wash); }
+.lat-crop-note { position: absolute; left: 6px; bottom: 6px; max-width: calc(100% - 12px); padding: 6px 10px; border-radius: 3px; background: #ffffff; color: #16191c; border: 1px solid #16191c; font: 13px/1.35 'Segoe UI', system-ui, sans-serif; pointer-events: none; }
+.lat-crop-note.lat-bad { border-color: #b62b26; color: #b62b26; }
+.lat-crop-resize-handle { position: absolute; z-index: 1; }
+.lat-resize-n, .lat-resize-s { left: 20px; right: 20px; height: 14px; cursor: ns-resize; }
+.lat-resize-e, .lat-resize-w { top: 20px; bottom: 20px; width: 14px; cursor: ew-resize; }
+.lat-resize-n { top: -7px; } .lat-resize-s { bottom: -7px; } .lat-resize-e { right: -7px; } .lat-resize-w { left: -7px; }
+.lat-resize-nw, .lat-resize-ne, .lat-resize-se, .lat-resize-sw { width: 20px; height: 20px; }
+.lat-resize-nw { top: -10px; left: -10px; cursor: nwse-resize; } .lat-resize-ne { top: -10px; right: -10px; cursor: nesw-resize; }
+.lat-resize-se { right: -10px; bottom: -10px; cursor: nwse-resize; } .lat-resize-sw { bottom: -10px; left: -10px; cursor: nesw-resize; }
+.lat-resize-nw::after, .lat-resize-ne::after, .lat-resize-se::after, .lat-resize-sw::after { content: ''; position: absolute; inset: 6px; background: #ffffff; border: 2px solid #0d699f; }
+
+/* The way into the reader, in the corner */
+.lat-reader-pill { position: fixed; right: 20px; bottom: 20px; z-index: 999998; display: flex; background: #ffffff; color: #16191c; border: 1.5px solid #16191c; border-radius: 4px; box-shadow: 0 2px 10px rgba(22, 25, 28, .28); transition: opacity .2s; }
+.lat-reader-pill.lat-scrolling { opacity: .35; }
+#lat-global-overlay .lat-reader-pill button { height: 38px; padding: 0 14px; border-radius: 2px; }
+#lat-global-overlay .lat-reader-pill button:hover { background: var(--lat-wash); }
+#lat-global-overlay .lat-reader-pill .lat-reader-pill-close { padding: 0 9px; border-left: 1px solid var(--lat-line); color: var(--lat-ink-2); }
+.lat-reader-pill-count { font-weight: 400; color: #56626b; }
+
+/* The reader: a dark desk, so that only the pages are bright. */
+.lat-reader-modal {
+  --lat-sheet: #1b1f22; --lat-ink: #eceff1; --lat-ink-2: #9ba8b0; --lat-line: #333b40; --lat-pencil: #3f6679; --lat-blue: #86cdec; --lat-wash: #2a3a43; --lat-red: #ff9a90;
+  position: fixed; inset: 0; width: 100%; height: 100dvh; z-index: 1000000; display: flex; flex-direction: column; overflow: hidden;
+  background: #121416; color: var(--lat-ink); font: 13px/1.4 var(--lat-font, 'Segoe UI', system-ui, sans-serif); text-align: left; user-select: none;
+}
+.lat-reader-header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 16px; background: var(--lat-sheet); }
+.lat-reader-title { flex: 1 1 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lat-reader-page-counter { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#lat-global-overlay .lat-reader-btn { height: 32px; padding: 0 12px; border: 1px solid var(--lat-line); border-radius: 4px; font-weight: 400; color: var(--lat-ink); }
+#lat-global-overlay .lat-reader-btn:hover:not(:disabled) { background: var(--lat-wash); }
+#lat-global-overlay .lat-reader-btn:disabled { color: var(--lat-ink-2); }
+#lat-global-overlay .lat-reader-btn-primary { background: var(--lat-ink); border-color: var(--lat-ink); color: #16191c; font-weight: 600; }
+#lat-global-overlay .lat-reader-btn-primary:hover:not(:disabled) { background: var(--lat-blue); border-color: var(--lat-blue); }
+.lat-reader-group { display: flex; border: 1px solid var(--lat-line); border-radius: 4px; overflow: hidden; }
+#lat-global-overlay .lat-reader-group .lat-reader-btn { height: 30px; border: 0; border-radius: 0; }
+#lat-global-overlay .lat-reader-group .lat-reader-btn + .lat-reader-btn { border-left: 1px solid var(--lat-line); }
+#lat-global-overlay .lat-reader-group .lat-reader-btn.active { background: var(--lat-ink); color: #16191c; }
+#lat-global-overlay .lat-reader-group .lat-reader-btn:focus-visible { outline-offset: -2px; }
+.lat-reader-status { color: var(--lat-blue); white-space: nowrap; }
+
+/* A ruler with one mark per page: tall where the translation is there, blue where the reader is. */
+.lat-reader-ruler { flex: none; display: flex; align-items: flex-end; height: 16px; padding: 0 16px; background: var(--lat-sheet); border-bottom: 1px solid var(--lat-pencil); }
+#lat-global-overlay .lat-reader-ruler button { flex: 1 1 0; min-width: 0; height: 16px; align-items: flex-end; justify-content: flex-start; }
+#lat-global-overlay .lat-reader-ruler button::before { content: ''; width: 2px; height: 5px; background: var(--lat-pencil); }
+#lat-global-overlay .lat-reader-ruler button[data-done='true']::before { height: 11px; background: var(--lat-ink-2); }
+#lat-global-overlay .lat-reader-ruler button:hover::before { background: var(--lat-ink); }
+#lat-global-overlay .lat-reader-ruler button[aria-current='page']::before { width: 100%; height: 4px; background: var(--lat-blue); }
+#lat-global-overlay .lat-reader-ruler button:focus-visible { outline-offset: -2px; }
+
+.lat-reader-toast { position: absolute; top: 76px; left: 50%; z-index: 3; transform: translateX(-50%); padding: 9px 14px; border-radius: 4px; background: #ffffff; color: #16191c; box-shadow: 0 3px 16px rgba(0, 0, 0, .5); }
+.lat-reader-toast.lat-bad { color: #b62b26; }
+.lat-reader-viewport { flex: 1 1 0; min-height: 0; width: 100%; position: relative; overflow: hidden auto; display: flex; flex-direction: column; align-items: center; }
+.lat-reader-empty { margin: auto; padding: 32px; color: var(--lat-ink-2); font-size: 15px; }
+.lat-reader-webtoon-container { width: 100%; margin: 0 auto; display: flex; flex-direction: column; align-items: center; }
+.lat-reader-webtoon-container.width-md { max-width: 768px; }
+.lat-reader-webtoon-container.width-lg { max-width: 1024px; }
+.lat-reader-page-item { position: relative; width: 100%; line-height: 0; background: #1b1f22; }
+.lat-reader-webtoon-container.width-fit .lat-reader-page-item { width: var(--lat-page-width, 768px); max-width: 100%; }
+#lat-global-overlay .lat-reader-page-img { display: block; width: 100%; max-width: none; height: auto; margin: 0; padding: 0; border: 0; user-select: none; }
+.lat-reader-page-note { position: absolute; left: 10px; bottom: 10px; padding: 5px 10px; border-radius: 3px; background: #ffffff; color: #0d699f; font: 13px/1.3 'Segoe UI', system-ui, sans-serif; pointer-events: none; }
+.lat-reader-page-note.lat-bad { color: #b62b26; }
+.lat-reader-spread { flex: 1 1 0; width: 100%; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 2px; padding: 8px 64px; }
+.lat-reader-spread.rtl { flex-direction: row-reverse; }
+.lat-reader-leaf { position: relative; display: flex; height: 100%; min-width: 0; align-items: center; }
+#lat-global-overlay .lat-reader-spread .lat-reader-page-img { width: auto; max-width: 100%; max-height: 100%; object-fit: contain; }
+#lat-global-overlay .lat-reader-nav-prev, #lat-global-overlay .lat-reader-nav-next { position: absolute; top: 0; bottom: 0; width: 56px; color: var(--lat-ink-2); }
+#lat-global-overlay .lat-reader-nav-prev { left: 0; }
+#lat-global-overlay .lat-reader-nav-next { right: 0; }
+#lat-global-overlay .lat-reader-nav-prev:hover, #lat-global-overlay .lat-reader-nav-next:hover { background: var(--lat-wash); color: var(--lat-ink); }
+#lat-global-overlay .lat-reader-viewport button:disabled { visibility: hidden; }
+
+@media (prefers-reduced-motion: reduce) {
+  #lat-global-overlay .lat-working { animation: none; }
+  .lat-reader-pill { transition: none; }
+}

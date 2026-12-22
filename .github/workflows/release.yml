@@ -1,0 +1,35 @@
+# Pushing a tag such as v1.2.0 builds the extension and publishes it under Releases.
+# The notes come from docs/releases/<tag>.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Pack
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(node -p "require('./dist/manifest.json').version")"
+          test ! -e dist/oneocr/model
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          mv dist "TheSpeed-$version"
+          zip -qr "TheSpeed-$version.zip" "TheSpeed-$version"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" "TheSpeed-${GITHUB_REF_NAME#v}.zip"
+          --title "The;Speed ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"

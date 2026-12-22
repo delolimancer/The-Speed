@@ -1,0 +1,224 @@
+import { describe, it, expect, vi } from 'vitest';
+
+vi.hoisted(() => {
+  const stubListener = { addListener: vi.fn() };
+  (globalThis as any).chrome = {
+    ...((globalThis as any).chrome || {}),
+    contextMenus: {
+      removeAll: vi.fn((cb) => cb?.()),
+      create: vi.fn(),
+      onClicked: stubListener,
+    },
+    runtime: {
+      ...((globalThis as any).chrome?.runtime ?? {}),
+      onMessage: stubListener,
+      onStartup: stubListener,
+      onInstalled: stubListener,
+    },
+  };
+});
+
+import type { PopupState } from '../shared/types';
+import { DEFAULT_POPUP_STATE } from '../shared/types';
+import { normalizePopupState } from './index';
+
+describe('normalizePopupState', () => {
+  it('normalizes missing or invalid renderFontPresetId to standard and flags changed', () => {
+    const legacyState = {
+      ...DEFAULT_POPUP_STATE,
+      renderFontPresetId: undefined as any,
+    } as PopupState;
+
+    const result = normalizePopupState(legacyState);
+    expect(result.changed).toBe(true);
+    expect(result.state.renderFontPresetId).toBe('standard');
+
+    const invalidState = {
+      ...DEFAULT_POPUP_STATE,
+      renderFontPresetId: 'comic-sans-fake' as any,
+    } as PopupState;
+
+    const invalidResult = normalizePopupState(invalidState);
+    expect(invalidResult.changed).toBe(true);
+    expect(invalidResult.state.renderFontPresetId).toBe('standard');
+  });
+
+  it('completes legacy state and deep-merges WebGPU overrides', () => {
+    const result = normalizePopupState({
+      activeEngineId: 'gg-translate',
+      webgpuOverrides: { inpaint: false } as PopupState['webgpuOverrides'],
+    });
+
+    expect(result.changed).toBe(true);
+    expect(result.state.webgpuOverrides).toEqual({ llm: true, inpaint: false, ocr: true, bubble: true, color: true });
+    expect(result.state.activeOcrId).toBe(DEFAULT_POPUP_STATE.activeOcrId);
+    expect(result.state.customApis).toEqual([]);
+  });
+
+  it('normalizes missing or invalid activeColorId to none', () => {
+    const invalidState = {
+      ...DEFAULT_POPUP_STATE,
+      activeColorId: 'invalid-color' as any,
+    } as PopupState;
+
+    const result = normalizePopupState(invalidState);
+    expect(result.changed).toBe(true);
+    expect(result.state.activeColorId).toBe('none');
+  });
+
+  it('preserves valid renderFontPresetId without flagging changed', () => {
+    const validState: PopupState = {
+      ...DEFAULT_POPUP_STATE,
+      renderFontPresetId: 'comic',
+    };
+
+    const result = normalizePopupState(validState);
+    expect(result.changed).toBe(false);
+    expect(result.state.renderFontPresetId).toBe('comic');
+  });
+
+  it('normalizes missing or invalid bubbleMode to neural', () => {
+    const legacyState = {
+      ...DEFAULT_POPUP_STATE,
+      bubbleMode: undefined as any,
+    } as PopupState;
+
+    const result = normalizePopupState(legacyState);
+    expect(result.changed).toBe(true);
+    expect(result.state.bubbleMode).toBe('neural');
+
+    const invalidState = {
+      ...DEFAULT_POPUP_STATE,
+      bubbleMode: 'invalid-mode' as any,
+    } as PopupState;
+
+    const invalidResult = normalizePopupState(invalidState);
+    expect(invalidResult.changed).toBe(true);
+    expect(invalidResult.state.bubbleMode).toBe('neural');
+  });
+
+  it('preserves an explicitly saved off bubble mode', () => {
+    const result = normalizePopupState({ ...DEFAULT_POPUP_STATE, bubbleMode: 'off' });
+    expect(result.changed).toBe(false);
+    expect(result.state.bubbleMode).toBe('off');
+  });
+
+  it('preserves valid bubbleMode options without flagging changed', () => {
+    const heuristicState: PopupState = {
+      ...DEFAULT_POPUP_STATE,
+      bubbleMode: 'heuristic',
+    };
+    expect(normalizePopupState(heuristicState).changed).toBe(false);
+    expect(normalizePopupState(heuristicState).state.bubbleMode).toBe('heuristic');
+
+    const neuralState: PopupState = {
+      ...DEFAULT_POPUP_STATE,
+      bubbleMode: 'neural',
+    };
+    expect(normalizePopupState(neuralState).changed).toBe(false);
+    expect(normalizePopupState(neuralState).state.bubbleMode).toBe('neural');
+  });
+
+  it.each([undefined, null, 'invalid', '', 0, 7, 'toString'])('defaults invalid or missing historyRetention %s to 1week', (historyRetention) => {
+    const savedState = { ...DEFAULT_POPUP_STATE, historyRetention } as unknown as PopupState;
+    const result = normalizePopupState(savedState);
+
+    expect(result.state.historyRetention).toBe('1week');
+    expect(result.changed).toBe(true);
+  });
+
+  it.each(['1day', '1week', '1month', 'never'] as const)('preserves valid historyRetention %s without flagging changed', (historyRetention) => {
+    const result = normalizePopupState({ ...DEFAULT_POPUP_STATE, historyRetention });
+
+    expect(result.state.historyRetention).toBe(historyRetention);
+    expect(result.changed).toBe(false);
+  });
+
+  it('defaults missing glossary settings to disabled and empty', () => {
+    const result = normalizePopupState({ activeEngineId: 'gg-translate' });
+    expect(result.state.glossaryEnabled).toBe(false);
+    expect(result.state.glossaryEntries).toEqual([]);
+  });
+
+  it('normalizes glossary data at the background storage boundary', () => {
+    const saved = {
+      ...DEFAULT_POPUP_STATE,
+      glossaryEnabled: 'true',
+      glossaryEntries: [
+        { source: '  先輩 ', target: ' Senpai ' },
+        { source: '', target: 'ignored' },
+        null,
+      ],
+    } as unknown as PopupState;
+    const result = normalizePopupState(saved);
+    expect(result.state.glossaryEnabled).toBe(false);
+    expect(result.state.glossaryEntries).toEqual([{ source: '先輩', target: 'Senpai' }]);
+    expect(result.changed).toBe(true);
+  });
+
+  it('preserves valid glossary preferences', () => {
+    const saved: PopupState = {
+      ...DEFAULT_POPUP_STATE,
+      glossaryEnabled: true,
+      glossaryEntries: [{ source: '先輩', target: 'Senpai' }],
+    };
+    expect(normalizePopupState(saved)).toEqual({ state: saved, changed: false });
+  });
+
+  it('normalizes disabledDomains and siteRules at storage boundary', () => {
+    const raw = {
+      ...DEFAULT_POPUP_STATE,
+      disabledDomains: [' MangaDex.Org ', 'mangadex.org', 'https://bato.to/read', 123],
+      siteRules: [
+        { domain: 'MangaDex.Org', selector: ' #readerarea img ', enabled: true },
+        { domain: '', selector: 'img', enabled: true },
+        { domain: 'bato.to', selector: '{bad}', enabled: true },
+        null,
+      ],
+    } as unknown as PopupState;
+
+    const result = normalizePopupState(raw);
+    expect(result.state.disabledDomains).toEqual(['mangadex.org', 'bato.to']);
+    expect(result.state.siteRules).toEqual([
+      { domain: 'mangadex.org', selector: '#readerarea img', enabled: true },
+    ]);
+    expect(result.changed).toBe(true);
+  });
+
+  it('migrates legacy settings without historyRetention to the seven-day default', () => {
+    const { historyRetention: _historyRetention, ...legacyState } = DEFAULT_POPUP_STATE;
+    const result = normalizePopupState(legacyState);
+
+    expect(result.state.historyRetention).toBe('1week');
+    expect(result.changed).toBe(true);
+  });
+
+  it('normalizes customPrompt and clamps to 250 characters', () => {
+    const longPrompt = 'A'.repeat(300);
+    const result = normalizePopupState({
+      ...DEFAULT_POPUP_STATE,
+      customPrompt: longPrompt,
+    });
+
+    expect(result.state.customPrompt).toHaveLength(250);
+    expect(result.changed).toBe(true);
+  });
+
+  it('preserves customPrompt in custom API configurations up to 4000 characters', () => {
+    const longApiPrompt = 'B'.repeat(4500);
+    const result = normalizePopupState({
+      ...DEFAULT_POPUP_STATE,
+      customApis: [
+        {
+          id: 'api-1',
+          provider: 'openai',
+          modelName: 'gpt-4o',
+          apiKey: 'key-1',
+          customPrompt: longApiPrompt,
+        },
+      ],
+    });
+
+    expect(result.state.customApis[0].customPrompt).toHaveLength(4000);
+  });
+});

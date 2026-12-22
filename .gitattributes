@@ -1,0 +1,10 @@
+* text=auto
+*.cmd text eol=crlf
+*.onnx binary
+models/** binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.png binary
+src/offscreen/utils/hyphenation/hypherData/** -text

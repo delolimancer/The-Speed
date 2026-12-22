@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en" class="lat-extension-page">
+<head>
+  <meta charset="UTF-8">
+  <title>The;Speed Offscreen Worker</title>
+  <link rel="stylesheet" href="/src/fonts.css">
+</head>
+<body>
+  <!-- This document is completely invisible to the user. It exists solely to give Chrome a DOM context to run heavy WebAssembly/ONNX processing without memory limits. -->
+  <script type="module" src="/src/offscreen/index.ts"></script>
+</body>
+</html>
