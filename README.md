@@ -40,8 +40,8 @@ npm run build
 Then load the `dist` folder the same way.
 
 Both work as they are: PaddleOCR reads the text, and its model (about 4 MB) downloads once, right after installing. The first
-page takes several seconds longer while the models load. Two steps make it better and faster; both need the
-source.
+page takes several seconds longer while the models load. Two steps make it better and faster.
+Both need the source.
 
 ### 1. Add OneOCR
 
