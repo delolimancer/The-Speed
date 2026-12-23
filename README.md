@@ -74,6 +74,10 @@ start-engine.cmd
 Run the first line with the second Python. Keep the window of `start-engine.cmd` open; after about 10 seconds it says
 `ready` and the extension uses it by itself. It listens on `127.0.0.1:8766` only and does not answer web pages.
 
+If the engine stops, for example because the PC ran out of memory, its window says so and starts it again after 10 seconds.
+If the window says `ready` but pages still take seconds, an antivirus may be holding the program you just built: allow
+`native/engine/thespeed_engine.exe` there. Without the engine, the models run in Chrome and need about 3.5 GB of free memory.
+
 ## Use
 
 | Key | What it does |

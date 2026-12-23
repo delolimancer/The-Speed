@@ -29,6 +29,7 @@ import {
 import { buildRefererRule } from './dnrRefererRule';
 import { findFinishedPage, pageKey, settingsSignature } from './resultCache';
 import { isGalleryPicture, otherServers, pictureKey } from '../shared/gallery';
+import { ENGINE_DOWN_ERROR, isEngineGone } from '../shared/translationErrors';
 import { RESULT_CACHE } from '../shared/variant';
 import { handPageOver } from '../shared/pageHandoff';
 
@@ -1262,6 +1263,29 @@ export async function processQueue() {
   }
 }
 
+/** Pages in a row that brought the in-browser engine down (no memory for its models). */
+let engineDownsInARow = 0;
+/** After this many the waiting pages are given up as well; the reader's next click tries again. */
+const MAX_ENGINE_DOWNS_IN_A_ROW = 2;
+
+/** Tells the tab that asked for a page that it failed, in the shape its listener expects. */
+function notifyJobFailed(tabId: number | undefined, srcUrl: string, error: string): void {
+  if (!tabId) return;
+  chrome.tabs.sendMessage(tabId, srcUrl.startsWith('lat-capture:')
+    ? { type: 'CAPTURE_TRANSLATION_ERROR', payload: { requestId: srcUrl.replace('lat-capture:', ''), error } }
+    : { type: 'TRANSLATION_ERROR', payload: { originalUrl: srcUrl, error } }).catch(() => {});
+}
+
+/** Gives up every page that still waits. */
+async function failQueuedJobs(error: string): Promise<void> {
+  for (const job of await db.translationJobs.where('status').equals('queued').toArray()) {
+    if (!job.id) continue;
+    await db.translationJobs.update(job.id, { status: 'error' });
+    announceJobStatus(job.id, 'error');
+    notifyJobFailed(job.tabId, job.srcUrl ?? '', error);
+  }
+}
+
 /**
  * Hands a recovered job's page to the tab that asked for it, in the same shape as a normal reply.
  *
@@ -1607,6 +1631,7 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
       await marked; // or a job that is done could stay 'processing' and hold up the queue
       await db.translationJobs.update(jobId, { status: 'completed' });
       announceJobStatus(jobId, 'completed');
+      engineDownsInARow = 0;
     } else if (offscreenResponse?.status === 'error') {
       throw new Error(offscreenResponse.error || 'Offscreen translation pipeline failed');
     }
@@ -1636,24 +1661,17 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     await db.translationJobs.update(jobId, { status: 'error' });
     announceJobStatus(jobId, 'error');
 
+    // A timeout is not corruption: a first-run weight download legitimately outlives the job
+    // budget, and recreating the document there would discard the partially loaded model and
+    // restart the download from zero. Rebuild only when the document is also unresponsive.
+    const isTimeout = /timed out|made no progress/i.test(errorStr);
+    const isUnresponsive = isTimeout ? !(await isOffscreenResponsive()) : false;
+
     // Notify tab immediately so the user interface spinner unfreezes without delay
-    if (tabId) {
-      if (srcUrl.startsWith('lat-capture:')) {
-        const requestId = srcUrl.replace('lat-capture:', '');
-        chrome.tabs.sendMessage(tabId, {
-          type: 'CAPTURE_TRANSLATION_ERROR',
-          payload: {
-            requestId,
-            error: errorStr
-          }
-        }).catch(() => {});
-      } else {
-        chrome.tabs.sendMessage(tabId, {
-          type: 'TRANSLATION_ERROR',
-          payload: { originalUrl: srcUrl, error: errorStr }
-        }).catch(() => {});
-      }
-    }
+    const engineGone = isUnresponsive || isEngineGone(errorStr);
+    notifyJobFailed(tabId, srcUrl, engineGone ? ENGINE_DOWN_ERROR : errorStr);
+    // Every page loads the models anew and brings the engine down again: that only makes the shortage worse.
+    if (engineGone && ++engineDownsInARow >= MAX_ENGINE_DOWNS_IN_A_ROW) await failQueuedJobs(ENGINE_DOWN_ERROR);
 
     // Defensive Recovery: Detect if failure was a WebGPU / GPU device or critical pipeline corruption.
     // When WebGPU crashes or gets wedged mid-kernel, the Offscreen Document's WebGPU device state is
@@ -1664,11 +1682,6 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     // (onnxruntime after a GPU out-of-memory) and Chrome garbage-collected it. That document still
     // holds the wedged GPU state and the dead job's heartbeat timer, so it is rebuilt as well.
     const isGpuOrPipelineCorruption = /recursively|MaxPool|ceil|device lost|Context Lost|OperationError|destroyed|pipeline failed|message channel closed/i.test(errorStr);
-    // A timeout is not corruption: a first-run weight download legitimately outlives the job
-    // budget, and recreating the document there would discard the partially loaded model and
-    // restart the download from zero. Rebuild only when the document is also unresponsive.
-    const isTimeout = /timed out|made no progress/i.test(errorStr);
-    const isUnresponsive = isTimeout ? !(await isOffscreenResponsive()) : false;
     if (isGpuOrPipelineCorruption || isUnresponsive) {
       console.warn(`[Background] Detected critical WebGPU/Offscreen corruption ("${errorStr}"). Recreating Offscreen document for clean recovery...`);
       try {

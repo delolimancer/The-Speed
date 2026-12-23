@@ -16,6 +16,8 @@ const offscreenState = vi.hoisted(() => {
     pingBehavior: 'pong' as 'pong' | 'hang',
     // Number of job (non-ping) messages the stub has received.
     jobMessageCount: 0,
+    // 'channel-closed': how many jobs in a row lose the document.
+    closedJobs: 1,
     // When > 0, a job message is answered after this many milliseconds instead of never.
     answerAfterMs: 0,
     // Mirrors chrome.offscreen's view of the document lifecycle.
@@ -27,6 +29,7 @@ const offscreenState = vi.hoisted(() => {
       state.customError = '';
       state.pingBehavior = 'pong';
       state.jobMessageCount = 0;
+      state.closedJobs = 1;
       state.answerAfterMs = 0;
       state.hasDocument = false;
       state.createdCount = 0;
@@ -101,8 +104,8 @@ const offscreenState = vi.hoisted(() => {
           return;
         }
         if (behavior === 'channel-closed') {
-          // First job: the document's response callback disappears without an answer.
-          if (state.jobMessageCount === 1) {
+          // First job(s): the document's response callback disappears without an answer.
+          if (state.jobMessageCount <= state.closedJobs) {
             if (callback) {
               (globalThis as any).chrome.runtime.lastError = {
                 message:
@@ -151,6 +154,7 @@ import {
   queueTranslation,
 } from './index';
 import { db } from '../db';
+import { ENGINE_DOWN_ERROR } from '../shared/translationErrors';
 
 const STALE_WINDOW_MS = 2 * 60 * 1000;
 
@@ -583,6 +587,38 @@ describe('WebGPU crash recovery', () => {
     await processQueue();
     expect(await waitForJobTerminalStatus(job2Id)).toBe('completed');
     await waitForRecovery(job1Id, errors);
+    errors.mockRestore();
+  });
+
+  it('gives up the waiting pages, with the reason, when the engine goes down twice in a row', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const add = async (n: number): Promise<number> => {
+      const id = (await db.translationJobs.add({ timestamp: Date.now() + n, status: 'queued', srcUrl: `https://cdn.example.com/low_${n}.webp`, tabId: 11 })) as number;
+      await db.images.add({ jobId: id, rawImageBlob: new Blob(['mock'], { type: 'image/png' }) });
+      return id;
+    };
+    const ids = [await add(1), await add(2), await add(3), await add(4), await add(5)];
+    offscreenState.sendMessageBehavior = 'channel-closed';
+    offscreenState.closedJobs = 99;
+    await processQueue();
+    for (const id of ids) expect(await waitForJobTerminalStatus(id)).toBe('error');
+    await waitForRecovery(ids[1], errors);
+    expect(offscreenState.jobMessageCount).toBe(2);
+    const told = (chrome.tabs.sendMessage as any).mock.calls.map(([, message]: any[]) => message).filter((m: any) => m.type === 'TRANSLATION_ERROR');
+    expect(told.map((m: any) => m.payload.originalUrl).sort()).toEqual([1, 2, 3, 4, 5].map((n) => `https://cdn.example.com/low_${n}.webp`));
+    expect(told.every((m: any) => m.payload.error === ENGINE_DOWN_ERROR)).toBe(true);
+
+    // Memory is free again: the next click works, and one crash later no longer stops the queue.
+    offscreenState.closedJobs = 0;
+    const again = await add(6);
+    await processQueue();
+    expect(await waitForJobTerminalStatus(again)).toBe('completed');
+    offscreenState.closedJobs = offscreenState.jobMessageCount + 1;
+    const [seventh, eighth] = [await add(7), await add(8)];
+    await processQueue();
+    expect(await waitForJobTerminalStatus(seventh)).toBe('error');
+    expect(await waitForJobTerminalStatus(eighth)).toBe('completed');
+    await waitForRecovery(seventh, errors);
     errors.mockRestore();
   });
 

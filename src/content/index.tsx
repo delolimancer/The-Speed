@@ -47,7 +47,7 @@ import {
   isTargetAlreadyTranslated,
   shouldQueueAutoTranslateTarget,
 } from './autoTranslateState';
-import { formatCropTranslationError, isQueueFullError } from '../shared/translationErrors';
+import { ENGINE_DOWN_ERROR, ENGINE_DOWN_LABEL, formatCropTranslationError, isQueueFullError } from '../shared/translationErrors';
 import {
   activeObjectUrls,
   isInChapterReader,
@@ -91,6 +91,8 @@ const MODEL_INITIALIZATION_LABEL = 'Loading model…';
 const MODEL_STAGE_LABELS: Record<string, string> = { ocr: 'Loading text recognition…', inpaint: 'Loading text removal…', translation: 'Loading the translator…', bubble: 'Loading bubble detection…' };
 // How long the translate button keeps its visible failure state after a terminal error.
 const TRANSLATION_FAILURE_VISIBLE_MS = 3000;
+/** A reason with something to do about it stays long enough to be read. */
+const ENGINE_DOWN_VISIBLE_MS = 12_000;
 const TRANSLATION_FAILURE_LABEL = 'Failed, click to try again';
 
 // In-memory registry mapping original/base image URLs to live DOM media targets
@@ -441,6 +443,7 @@ function TranslateButton({
   // looked like nothing happened. The button shows the failure briefly, then returns to
   // its idle look so the next click reads as a retry.
   const [hasFailed, setHasFailed] = useState(false);
+  const [failureLabel, setFailureLabel] = useState(TRANSLATION_FAILURE_LABEL);
   // The translated <img> carries a blob src; the backup attr is the durable registry key.
   // Using the live src here lost the record after hover re-resolution and made the eye button
   // toggle its local state while the image stayed translated.
@@ -675,11 +678,13 @@ function TranslateButton({
             failureResetTimeoutRef.current = null;
           }
           if (message.type === 'TRANSLATION_ERROR') {
+            const engineDown = message.payload.error === ENGINE_DOWN_ERROR;
+            setFailureLabel(engineDown ? ENGINE_DOWN_LABEL : TRANSLATION_FAILURE_LABEL);
             setHasFailed(true);
             failureResetTimeoutRef.current = setTimeout(() => {
               failureResetTimeoutRef.current = null;
               setHasFailed(false);
-            }, TRANSLATION_FAILURE_VISIBLE_MS);
+            }, engineDown ? ENGINE_DOWN_VISIBLE_MS : TRANSLATION_FAILURE_VISIBLE_MS);
           } else {
             setHasFailed(false);
             setIsTranslated(true);
@@ -734,11 +739,11 @@ function TranslateButton({
         }}
         disabled={activeTranslating}
         className={activeTranslating ? 'lat-working' : finished && !hasFailed ? 'lat-icon-btn' : undefined}
-        aria-label={hasFailed ? TRANSLATION_FAILURE_LABEL : finished ? 'Translate again' : undefined}
+        aria-label={hasFailed ? failureLabel : finished ? 'Translate again' : undefined}
         title={finished && !hasFailed ? 'Translate again' : undefined}
         aria-describedby={showInitializationLabel && !hasFailed ? initializationLabelId : undefined}
       >
-        {hasFailed ? TRANSLATION_FAILURE_LABEL
+        {hasFailed ? failureLabel
           : activeTranslating ? <span id={initializationLabelId} role="status">{showInitializationLabel ? initializationText : 'Translating'}</span>
             : finished ? <RotateCcw size={15} aria-hidden="true" /> : 'Translate'}
       </button>
@@ -1663,7 +1668,8 @@ function GlobalOverlay() {
       // Late results belong to the queued chapter, never a same-URL image in the new SPA chapter.
       // Readers that change the address with every page do show the very picture that was queued.
       if (!target || (record.sourcePage !== currentSourcePage() && !samePicture(target.srcUrl, originalUrl))) {
-        console.warn(`[Content Script] Target media element detached or chapter changed; translation archived when context is known: ${originalUrl}`);
+        // Every page translated in advance ends here (planGallery), so this is no warning: Chrome lists those as errors.
+        console.log(`[Content Script] Translated page kept until it is on screen: ${originalUrl}`);
         return;
       }
 

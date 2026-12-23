@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatCropTranslationError, isQueueFullError } from './translationErrors';
+import { ENGINE_DOWN_ERROR, formatCropTranslationError, isEngineGone, isQueueFullError } from './translationErrors';
 
 describe('isQueueFullError', () => {
   it('matches the capacity reason emitted by the background', () => {
@@ -25,6 +25,12 @@ describe('formatCropTranslationError', () => {
   it('asks for a page reload when the extension is unreachable', () => {
     expect(formatCropTranslationError('Could not establish connection. Receiving end does not exist.'))
       .toContain('Reload the page');
+  });
+
+  it('says what to do when the PC is out of memory', () => {
+    expect(formatCropTranslationError(ENGINE_DOWN_ERROR)).toContain('Close some tabs');
+    expect(isEngineGone('A listener indicated an asynchronous response by returning true, but the message channel closed before a response was received')).toBe(true);
+    expect(isEngineGone('PROCESS_JOB made no progress for 60s (stall limit 60s)')).toBe(false);
   });
 
   it('falls back to a retry hint instead of showing internals', () => {
