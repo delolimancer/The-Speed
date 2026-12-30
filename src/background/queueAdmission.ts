@@ -112,16 +112,21 @@ export function pickNextQueuedJob<T extends { id?: number; priority?: number }>(
   return best;
 }
 
+/** Places kept for pages on screen when the queue is full of pages asked for in advance. */
+const ON_SCREEN_ROOM = 4;
+
 /**
  * Resolves the queue capacity for the requesting surface.
  *
  * @param concurrency - User-configured interactive concurrency, if any.
  * @param isBatch - Whether the request comes from the batch chapter scanner.
  * @param isGallery - Whether it is a page of a gallery, whose next pages are translated in advance (shared/gallery.ts).
+ * @param onScreen - Whether the reader is looking at it: pages asked for in advance must not keep it out.
  * @returns Batch cap for batch requests, otherwise the clamped interactive cap.
  */
-export function resolveQueueCapacity(concurrency: number | undefined, isBatch: boolean, isGallery = false): number {
+export function resolveQueueCapacity(concurrency: number | undefined, isBatch: boolean, isGallery = false, onScreen = false): number {
   if (isBatch) return MAX_BATCH_QUEUE_CAPACITY;
+  if (onScreen) return resolveQueueCapacity(concurrency, false, isGallery) + ON_SCREEN_ROOM;
   // Room for the pages ahead of the reader twice over: after a jump the old ones are still waiting.
   const ahead = Math.max(AHEAD_PAGES, isGallery ? GALLERY_AHEAD_PAGES : 0);
   if (ahead > 0) return MAX_INTERACTIVE_QUEUE_CAPACITY + 2 * ahead;

@@ -509,7 +509,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         console.log('[Background] Received TRANSLATE_IMAGE from content script. URL:', srcUrl);
-        queueTranslation(srcUrl, _sender.tab?.id, false, Number(message.priority) || undefined)
+        queueTranslation(srcUrl, _sender.tab?.id, false, Number(message.priority) || undefined, message.onScreen === true)
           .then((admission) => sendResponse(toTranslationAck(admission)))
           .catch((err) => sendResponse({ status: 'error', error: err instanceof Error ? err.message : String(err) }));
       }).catch((err) => {
@@ -966,9 +966,10 @@ export async function sendMessageToOffscreen(
  * @param {number} [tabId] - The ID of the tab that requested the translation (for returning result).
  * @param {boolean} [isBatch=false] - Whether this is a batch queue from the chapter scanner.
  * @param {number} [priority] - Higher runs first among queued jobs.
+ * @param {boolean} [onScreen=false] - Whether the reader is looking at it.
  * @returns {Promise<QueueAdmission>} Whether the request was queued, already in flight, or rejected.
  */
-export async function queueTranslation(srcUrl: string, tabId?: number, isBatch = false, priority?: number): Promise<QueueAdmission> {
+export async function queueTranslation(srcUrl: string, tabId?: number, isBatch = false, priority?: number, onScreen = false): Promise<QueueAdmission> {
   // Guard against duplicate queueing if a job for this URL is currently in flight.
   // Only actively-running jobs may be treated as stale, and only after the same
   // no-progress window reclaimStaleJobs uses: a 'queued' job can legitimately wait
@@ -994,7 +995,7 @@ export async function queueTranslation(srcUrl: string, tabId?: number, isBatch =
   // what actually happened instead of assuming every request joined the queue.
   const stateData = await chrome.storage.local.get(STORAGE_KEYS.POPUP_STATE);
   const popupState = stateData[STORAGE_KEYS.POPUP_STATE] as PopupState | undefined;
-  const maxQueueCapacity = resolveQueueCapacity(popupState?.concurrency, isBatch, isGalleryPicture(srcUrl));
+  const maxQueueCapacity = resolveQueueCapacity(popupState?.concurrency, isBatch, isGalleryPicture(srcUrl), onScreen);
   const queuedCount = await db.translationJobs.where('status').equals('queued').count();
   const admission = classifyQueueAdmission({
     inFlight: Boolean(inFlightJob),

@@ -61,6 +61,12 @@ describe('classifyQueueAdmission', () => {
 });
 
 describe('resolveQueueCapacity', () => {
+  it('keeps room for a page on screen when pages asked for in advance fill the queue', () => {
+    const full = resolveQueueCapacity(undefined, false);
+    expect(resolveQueueCapacity(undefined, false, false, true)).toBeGreaterThan(full + 1);
+    expect(resolveQueueCapacity(undefined, true, false, true)).toBe(MAX_BATCH_QUEUE_CAPACITY);
+  });
+
   it('keeps the batch cap above the interactive cap', () => {
     expect(MAX_BATCH_QUEUE_CAPACITY).toBeGreaterThan(MAX_INTERACTIVE_QUEUE_CAPACITY);
     expect(resolveQueueCapacity(undefined, true)).toBe(MAX_BATCH_QUEUE_CAPACITY);

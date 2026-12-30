@@ -31,11 +31,16 @@
     }
   };
 
+  const MIN_PAGE_WIDTH = 300;
+  const MIN_PAGE_HEIGHT = 400;
+
   interface AnonEntry {
     src: string;
     element: HTMLImageElement;
     img: HTMLImageElement;
     pending: ((img: HTMLImageElement) => void)[];
+    /** No readable copy could be had: the picture itself is drawn, as the site meant it. */
+    failed?: boolean;
   }
 
   const anonCache = new WeakMap<HTMLImageElement, AnonEntry>();
@@ -101,6 +106,24 @@
     }
   };
 
+  /**
+   * The browser may still hold the picture from when the site loaded it without asking for permission; that stored answer
+   * then fails every later request with it, for example after a reload. Asking the server again gets one that may be read.
+   */
+  const loadAgain = async (src: string): Promise<HTMLImageElement> => {
+    const response = await fetch(src, { mode: 'cors', credentials: 'omit', cache: 'reload' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const url = URL.createObjectURL(await response.blob());
+    const img = new Image();
+    img.src = url;
+    try {
+      await img.decode();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    return img;
+  };
+
   CanvasRenderingContext2D.prototype.drawImage = function (
     image: CanvasImageSource,
     ...args: any[]
@@ -125,17 +148,26 @@
       );
       anonImg.addEventListener(
         'error',
-        () => flushPending(entry!, entry!.element),
+        () => {
+          const waiting = entry!;
+          // Icons and map tiles are not worth another download.
+          const isPage = waiting.element.naturalWidth >= MIN_PAGE_WIDTH && waiting.element.naturalHeight >= MIN_PAGE_HEIGHT;
+          (isPage ? loadAgain(src) : Promise.reject()).then((img) => {
+            waiting.img = img;
+            flushPending(waiting, img);
+          }, () => {
+            waiting.failed = true;
+            flushPending(waiting, waiting.element);
+          });
+        },
         { once: true }
       );
       anonImg.src = src;
     }
 
     const anonImg = entry.img;
-    if (anonImg.complete) {
-      const target = anonImg.naturalWidth > 0 ? anonImg : image;
-      return (origDrawImage as any).apply(this, [target, ...args]);
-    }
+    if (entry.failed) return (origDrawImage as any).apply(this, [image, ...args]);
+    if (anonImg.complete && anonImg.naturalWidth > 0) return (origDrawImage as any).apply(this, [anonImg, ...args]);
 
     entry.pending.push(deferDraw(this, args));
   };

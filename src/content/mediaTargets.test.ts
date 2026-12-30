@@ -441,14 +441,17 @@ describe('hover media resolution', () => {
     expect(feedQuerySpy).not.toHaveBeenCalled();
   });
 
-  it('caches canvas dataURL across repeated hover checks to avoid synchronous toDataURL GPU stalls', () => {
+  it('encodes a canvas once across repeated hover checks and keeps its short address', () => {
+    const drawn = new Uint8ClampedArray(24 * 24 * 4).map((_, i) => (i * 7) % 256);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ clearRect() {}, drawImage() {}, getImageData: () => ({ data: drawn }) } as any);
     const canvas = document.createElement('canvas');
     canvas.width = 400;
     canvas.height = 300;
     setRect(canvas, LARGE_RECT);
     document.body.append(canvas);
 
-    const toDataUrlSpy = vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/png;base64,mockedCanvasData');
+    const toDataUrlSpy = vi.spyOn(canvas, 'toDataURL').mockReturnValue(`data:image/png;base64,${btoa('page one')}`);
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:https://reader.example/page-one') }));
     Object.defineProperty(document, 'elementsFromPoint', {
       configurable: true,
       value: vi.fn(() => [canvas]),
@@ -461,10 +464,10 @@ describe('hover media resolution', () => {
     expect(first?.kind).toBe('canvas');
     expect(toDataUrlSpy).toHaveBeenCalledTimes(1);
 
-    // Second hover immediately after must use the cached data URL
+    // The second hover finds the same page and must not encode it again
     const second = resolveHoverMediaTarget(event);
     expect(second).not.toBeNull();
-    expect(second?.srcUrl).toBe('data:image/png;base64,mockedCanvasData');
+    expect(second?.srcUrl).toBe('blob:https://reader.example/page-one');
     expect(toDataUrlSpy).toHaveBeenCalledTimes(1);
   });
 });

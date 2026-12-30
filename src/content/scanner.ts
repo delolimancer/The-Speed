@@ -1,3 +1,4 @@
+import { hasCanvasPages } from './canvasPages';
 import {
   findSharperSource,
   discoverMediaTargets,
@@ -241,6 +242,8 @@ export function scanChapterPages(
   customSelector?: string,
   isTranslatedCheck?: (url: string) => { isTranslated: boolean; translatedUrl?: string }
 ): ScannedPageImage[] {
+  // Such a reader keeps only the canvases near the open page: what is found there would be a chapter with holes, plus adverts.
+  if (!customSelector && hasCanvasPages()) return [];
   const mediaTargets = discoverMediaTargets(root, customSelector);
   const seenUrls = new Set<string>();
   const scanned: ScannedPageImage[] = [];

@@ -42,6 +42,7 @@ import { createHiddenPageTarget, planPagesAhead } from './aheadPlanner';
 import { AHEAD_PAGES, NATIVE_ENGINE } from '../shared/variant';
 import { GALLERY_AHEAD_PAGES, galleryAddress, isGalleryPicture, isGalleryPreview, pictureKey, PictureSet, samePicture } from '../shared/gallery';
 import { currentGallery } from './galleryPages';
+import { hasCanvasPages, hasNewPage, isPageCanvas } from './canvasPages';
 import {
   createAutoTranslateRetryScheduler,
   isTargetAlreadyTranslated,
@@ -70,6 +71,14 @@ const NATIVE_WAKE_INTERVAL_MS = 1200;
  * pages are usually done before the reader reaches them.
  */
 const AUTO_TRANSLATE_LOOKAHEAD = '50% 200% 200% 200%';
+const CANVAS_CHECK_INTERVAL_MS = 400;
+
+/** @returns How many pixels a page is away from the screen: 0 while any of it is visible. */
+function distanceToScreen(surface: Element | undefined): number {
+  if (!surface?.isConnected) return Infinity;
+  const { left, right, top, bottom } = surface.getBoundingClientRect();
+  return Math.max(0, left - window.innerWidth, -right) + Math.max(0, top - window.innerHeight, -bottom);
+}
 /**
  * Cap on pending incremental scan roots per mutation flush. Bursts beyond this size are
  * streaming content that is still settling; excess entries are dropped and stable
@@ -1750,6 +1759,8 @@ function GlobalOverlay() {
     const translatedSources = new WeakSet<Element>();
     const retryScheduler = createAutoTranslateRetryScheduler();
     const targetsBySurface = new WeakMap<HTMLElement, MediaTarget>();
+    /** Pages the full queue refused, by address. */
+    const waitingTargets = new Map<string, MediaTarget>();
     const observedMutationRoots = new WeakSet<Node>();
     let rescanTimeoutId: number | null = null;
     let flushTimeoutId: number | null = null;
@@ -1775,11 +1786,14 @@ function GlobalOverlay() {
       // this, scrolling queued pages had no visible spinner and looked ignored.
       if (target.surfaceElement.getBoundingClientRect().width > 0) rememberPendingImage(srcUrl, target);
       setTranslatingUrls((current) => new Set(current).add(srcUrl));
-      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...(priority ? { priority } : {}) }, (response) => {
+      const onScreen = distanceToScreen(target.surfaceElement) === 0;
+      const rank = priority ?? (onScreen ? Date.now() : undefined);
+      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...(rank ? { priority: rank } : {}), ...(onScreen ? { onScreen } : {}) }, (response) => {
         const failure = chrome.runtime.lastError?.message
           || (response?.status === 'error' ? response.error : undefined);
         if (!failure) {
           retryScheduler.settle(srcUrl);
+          waitingTargets.delete(srcUrl);
           return;
         }
 
@@ -1793,6 +1807,7 @@ function GlobalOverlay() {
 
         if (isQueueFullError(failure)
           && retryScheduler.schedule(srcUrl, () => dispatchAutoTranslate(target, srcUrl))) {
+          waitingTargets.set(srcUrl, target);
           // Keep the URL locked through the backoff: another observer event must not start
           // a second request while one retry is already pending.
           console.log('[Content Script] Auto-Translate retry scheduled after queue rejection:', srcUrl);
@@ -1807,6 +1822,7 @@ function GlobalOverlay() {
 
     const queueVisibleImage = (target: MediaTarget, priority?: number) => {
       const { srcUrl } = target;
+      if (target.kind === 'canvas' ? !isPageCanvas(target.sourceElement) : hasCanvasPages()) return;
       // The chapter reader shows finished pages in images of its own: those are results, not pages to translate.
       if (activeObjectUrls.has(srcUrl)) return;
       // Previews and covers are too small to read; the pages they stand for are translated when they are read.
@@ -1919,12 +1935,23 @@ function GlobalOverlay() {
     };
     chrome.runtime.onMessage.addListener(onAdvanceFailure);
 
+    /** A finished page leaves room in the queue: the nearest one that was refused takes it, instead of waiting seconds. */
+    const onRoomInQueue = (message: any): void => {
+      if (message?.type !== 'IMAGE_TRANSLATED' && (message?.type !== 'TRANSLATION_ERROR' || isQueueFullError(message.payload?.error))) return;
+      const next = retryScheduler.pendingUrls()
+        .map((url) => ({ url, distance: distanceToScreen(waitingTargets.get(url)?.surfaceElement) }))
+        .sort((a, b) => a.distance - b.distance)[0];
+      if (next) retryScheduler.runNow(next.url);
+    };
+    chrome.runtime.onMessage.addListener(onRoomInQueue);
+
     const intersectionObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         const target = targetsBySurface.get(entry.target as HTMLElement);
         if (entry.isIntersecting && target) queueVisibleImage(target);
       }
-    }, { rootMargin: AUTO_TRANSLATE_LOOKAHEAD });
+      // Readers that turn pages sideways cut them off at their own frame: scrollMargin looks past it.
+    }, { rootMargin: AUTO_TRANSLATE_LOOKAHEAD, scrollMargin: AUTO_TRANSLATE_LOOKAHEAD } as IntersectionObserverInit);
 
     // An image queued ahead that comes on screen runs next, before other look-ahead pages.
     const visibilityObserver = new IntersectionObserver((entries) => {
@@ -1933,6 +1960,10 @@ function GlobalOverlay() {
       for (const entry of entries) {
         const target = targetsBySurface.get(entry.target as HTMLElement);
         if (!entry.isIntersecting || !target || !queuedUrls.has(target.srcUrl)) continue;
+        if (retryScheduler.hasPending(target.srcUrl)) {
+          retryScheduler.runNow(target.srcUrl);
+          continue;
+        }
         try {
           chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGE', url: target.srcUrl }, () => void chrome.runtime.lastError);
         } catch {
@@ -2099,6 +2130,13 @@ function GlobalOverlay() {
       scheduleFlush(isReady ? 0 : undefined); // a page translated in advance is shown at once
     });
 
+    // Nothing tells that a canvas was drawn on, or that it shows another page now.
+    const canvasTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      for (const canvas of document.querySelectorAll('canvas')) if (isPageCanvas(canvas) && hasNewPage(canvas)) pendingAddedRoots.add(canvas);
+      if (pendingAddedRoots.size > 0) scheduleFlush();
+    }, CANVAS_CHECK_INTERVAL_MS);
+
     observeImages();
     planGallery();
     mutationObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'style', 'href'] });
@@ -2107,6 +2145,7 @@ function GlobalOverlay() {
 
     return () => {
       listeners.abort();
+      window.clearInterval(canvasTimer);
       mutationObserver.disconnect();
       intersectionObserver.disconnect();
       visibilityObserver.disconnect();
@@ -2118,6 +2157,7 @@ function GlobalOverlay() {
       if (galleryPlanTimeoutId !== null) window.clearTimeout(galleryPlanTimeoutId);
       try {
         chrome.runtime.onMessage.removeListener(onAdvanceFailure);
+        chrome.runtime.onMessage.removeListener(onRoomInQueue);
       } catch {
         // Extension context invalidated.
       }

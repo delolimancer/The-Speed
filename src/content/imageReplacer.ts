@@ -1,4 +1,5 @@
 import { knownCopy, originalCopy } from './originals';
+import { drawOnCanvas } from './canvasPages';
 import type { ChapterTranslationRecord } from './chapterZip';
 import {
   findSharperSource,
@@ -314,6 +315,8 @@ export function replaceImageWithTranslation(target: MediaTarget, record: Chapter
     } else if (kind === 'background') {
       if (!surfaceElement.hasAttribute('data-lat-orig-bg')) surfaceElement.setAttribute('data-lat-orig-bg', surfaceElement.style.backgroundImage);
       surfaceElement.style.backgroundImage = `url("${safeUrl}")`;
+    } else if (kind === 'canvas') {
+      void drawOnCanvas(sourceElement as HTMLCanvasElement, originalUrl, safeUrl);
     } else {
       sourceElement.setAttribute('href', safeUrl);
       sourceElement.setAttributeNS('http://www.w3.org/1999/xlink', 'href', safeUrl);
@@ -372,6 +375,8 @@ export function toggleImageDisplay(target: MediaTarget, showOriginal: boolean, r
       } else if (kind === 'background') {
         const origBg = surfaceElement.getAttribute('data-lat-orig-bg') || '';
         surfaceElement.style.backgroundImage = origBg;
+      } else if (kind === 'canvas') {
+        void drawOnCanvas(sourceElement as HTMLCanvasElement, target.srcUrl, target.srcUrl);
       } else {
         const origSrc = sourceElement.getAttribute('data-lat-orig-src') || target.srcUrl;
         sourceElement.setAttribute('href', origSrc);
@@ -398,6 +403,8 @@ export function toggleImageDisplay(target: MediaTarget, showOriginal: boolean, r
           reapplyMediaTargetStyles(targetImg, surfaceElement);
         } else if (kind === 'background') {
           surfaceElement.style.backgroundImage = `url("${appliedSrc}")`;
+        } else if (kind === 'canvas') {
+          void drawOnCanvas(sourceElement as HTMLCanvasElement, target.srcUrl, appliedSrc);
         } else {
           sourceElement.setAttribute('href', appliedSrc);
           sourceElement.setAttributeNS('http://www.w3.org/1999/xlink', 'href', appliedSrc);

@@ -252,7 +252,7 @@ describe('real content reading shortcut wiring', () => {
     await mount('hover');
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 
-    expect(sendMessage).toHaveBeenCalledWith({ type: 'TRANSLATE_IMAGE', url: target.srcUrl }, expect.any(Function));
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'TRANSLATE_IMAGE', url: target.srcUrl, priority: expect.any(Number), onScreen: true }, expect.any(Function));
     const control = document.querySelector<HTMLElement>('[data-lat-translate-control]');
     expect(control).not.toBeNull();
     expect(control?.dataset.latSrcUrl).toBe(target.srcUrl);

@@ -1,3 +1,4 @@
+import { canvasPageUrl } from './canvasPages';
 import { pageOfGalleryPreview } from './galleryPages';
 import { AD_NOISE_CONTAINER_SELECTORS, MANGA_READER_CONTAINER_SELECTORS } from '../shared/siteRules';
 
@@ -31,16 +32,6 @@ const MAX_HOVER_ANCESTOR_DEPTH = 2;
 const MAX_CONTAINER_MEDIA_ELEMENTS = 12;
 /** Selector matching post/card containers that bound individual feed items (e.g. tweets, list items). */
 const CARD_CONTAINER_SELECTOR = 'article, [role="article"], li, [data-testid*="cell"], [data-testid*="tweet"]';
-/** Canvas DataURL cache TTL in milliseconds to prevent synchronous GPU stalls during hover/scan. */
-const CANVAS_DATA_URL_CACHE_TTL_MS = 2000;
-
-interface CanvasCacheEntry {
-  url: string;
-  width: number;
-  height: number;
-  timestamp: number;
-}
-const canvasCache = new WeakMap<HTMLCanvasElement, CanvasCacheEntry>();
 
 export type MediaTargetKind = 'img' | 'background' | 'svg-image' | 'canvas';
 
@@ -441,24 +432,7 @@ function createNonHtmlImageTarget(element: Element): MediaTarget | null {
   if (!hasEligibleRect(element) || !isVisibleElement(element)) return null;
 
   if (element instanceof HTMLCanvasElement) {
-    const now = Date.now();
-    const cached = canvasCache.get(element);
-    let srcUrl = '';
-    if (cached && cached.width === element.width && cached.height === element.height && (now - cached.timestamp) < CANVAS_DATA_URL_CACHE_TTL_MS) {
-      srcUrl = cached.url;
-    } else {
-      try {
-        srcUrl = element.toDataURL('image/png');
-        canvasCache.set(element, {
-          url: srcUrl,
-          width: element.width,
-          height: element.height,
-          timestamp: now,
-        });
-      } catch {
-        srcUrl = '';
-      }
-    }
+    const srcUrl = canvasPageUrl(element);
     const anchorElement = resolveAnchorElement(element);
     if (!srcUrl || !anchorElement) return null;
     return {
@@ -572,7 +546,7 @@ export function discoverMediaTargets(root: ParentNode = document, customSelector
     if (targets.length > 0) return targets;
   }
 
-  const MEDIA_QUERY_SELECTOR = 'img, picture img, svg image, [style*="background-image"]';
+  const MEDIA_QUERY_SELECTOR = 'img, picture img, svg image, canvas, [style*="background-image"]';
   for (const queryRoot of collectQueryRoots(root)) {
     for (const element of Array.from(queryRoot.querySelectorAll(MEDIA_QUERY_SELECTOR))) {
       if (isElementInNoiseContainer(element)) continue;
@@ -598,7 +572,7 @@ export function discoverMediaTargets(root: ParentNode = document, customSelector
 export function discoverAddedMediaTargets(node: Element, customSelector?: string): MediaTarget[] {
   const seenSurfaces = new Set<HTMLElement>();
   const targets: MediaTarget[] = [];
-  const candidates: Element[] = [node, ...node.querySelectorAll('img, picture img, svg image')];
+  const candidates: Element[] = [node, ...node.querySelectorAll('img, picture img, svg image, canvas')];
   for (const element of candidates) {
     if (isElementInNoiseContainer(element)) continue;
     const target = element instanceof HTMLImageElement ? createMediaTarget(element) : createNonHtmlImageTarget(element);

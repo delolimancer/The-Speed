@@ -63,6 +63,10 @@ export function shouldQueueAutoTranslateTarget(
 export interface AutoTranslateRetryScheduler {
   hasPending(url: string): boolean;
   schedule(url: string, retry: () => void): boolean;
+  /** Pages that wait for room in the queue. */
+  pendingUrls(): string[];
+  /** Sends a waiting page now, without using up one of its retries. */
+  runNow(url: string): void;
   settle(url: string): void;
   dispose(): void;
 }
@@ -79,6 +83,7 @@ export interface AutoTranslateRetryScheduler {
 export function createAutoTranslateRetryScheduler(): AutoTranslateRetryScheduler {
   const attempts = new Map<string, number>();
   const timers = new Map<string, number>();
+  const retries = new Map<string, () => void>();
   let disposed = false;
 
   return {
@@ -94,11 +99,27 @@ export function createAutoTranslateRetryScheduler(): AutoTranslateRetryScheduler
       attempts.set(url, completedRetries + 1);
       const timer = window.setTimeout(() => {
         timers.delete(url);
+        retries.delete(url);
         if (disposed) return;
         retry();
       }, delay);
       timers.set(url, timer);
+      retries.set(url, retry);
       return true;
+    },
+
+    pendingUrls(): string[] {
+      return [...timers.keys()];
+    },
+
+    runNow(url: string): void {
+      const retry = retries.get(url);
+      if (disposed || !retry) return;
+      window.clearTimeout(timers.get(url));
+      timers.delete(url);
+      retries.delete(url);
+      attempts.delete(url);
+      retry();
     },
 
     settle(url: string): void {
@@ -109,6 +130,7 @@ export function createAutoTranslateRetryScheduler(): AutoTranslateRetryScheduler
       disposed = true;
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
+      retries.clear();
       attempts.clear();
     },
   };

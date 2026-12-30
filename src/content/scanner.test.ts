@@ -101,3 +101,13 @@ describe('scanner unit tests', () => {
     expect(scanned[1].translatedUrl).toBe('blob:translated-2');
   });
 });
+
+describe('readers that draw their pages on canvases', () => {
+  it('offers no chapter: only the pages near the open one exist there', () => {
+    const pages = [1, 2, 3].map(() => Object.assign(document.createElement('canvas'), { width: 764, height: 1200 }));
+    for (const page of pages) page.getBoundingClientRect = () => ({ left: 0, top: 0, right: 424, bottom: 664, width: 424, height: 664 }) as DOMRect;
+    document.body.replaceChildren(...pages);
+    expect(scanChapterPages(document)).toEqual([]);
+    document.body.replaceChildren();
+  });
+});

@@ -163,4 +163,23 @@ describe('auto-translate retry scheduler', () => {
     expect(scheduler.hasPending('page.png')).toBe(false);
     expect(scheduler.schedule('page.png', retry)).toBe(false);
   });
+
+  it('sends a waiting page at once when there is room, and only once', () => {
+    const scheduler = createAutoTranslateRetryScheduler();
+    const retry = vi.fn();
+
+    scheduler.schedule('page.png', retry);
+    expect(scheduler.pendingUrls()).toEqual(['page.png']);
+    scheduler.runNow('page.png');
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(scheduler.pendingUrls()).toEqual([]);
+    vi.advanceTimersByTime(60_000);
+    scheduler.runNow('page.png');
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    // It did not use up a retry: the next refusal waits the first delay again.
+    scheduler.schedule('page.png', retry);
+    vi.advanceTimersByTime(AUTO_TRANSLATE_RETRY_BASE_DELAY_MS);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
 });
