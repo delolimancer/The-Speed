@@ -36,6 +36,7 @@ import { analyzePageText } from './PageTextAnalysis';
 import { resolveBubbleLayoutsDetailed, type BubbleGeometry } from './BubbleLayoutService';
 import { loadHyphenationLanguage } from '../utils/hyphenation';
 import type { ColorTierId } from '../../shared/colorTiers';
+import { shortenScreams } from '../../shared/utils/textCleaning';
 import { ColorManager } from './ColorManager';
 import { ColorCacheManager } from './ColorCacheManager';
 import { colorRegistry } from '../engines/color/colorRegistry';
@@ -869,7 +870,7 @@ export class PipelineOrchestrator {
       // A missing or blank block from the translator must never erase its source pixels without a
       // replacement. Substitute the recognized text, exactly like the waterfall's engine failure path.
       translatedTexts = translatedTexts.map((text, index) =>
-        text && text.trim() ? text : (ocrResult.texts[index] ?? ''),
+        text && text.trim() ? shortenScreams(text) : (ocrResult.texts[index] ?? ''),
       );
 
       // 7. Bake the translated text into the image for the Live Web return

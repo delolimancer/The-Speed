@@ -86,6 +86,8 @@ export class LexiconSoundEffectClassifier implements IArtworkClassifier {
    * @returns Sound-effect match when the block is a dictionary onomatopoeia.
    */
   classify(block: OcrBlockDescriptor): ArtworkMatch {
+    // The dictionary also holds what people say ("\u3046\u3093", "\u304a\u3044"); in a balloon it is said.
+    if (block.inBubble) return { isArtwork: false };
     const key = LexiconSoundEffectClassifier.normalize(block.text);
     if (key.length < MIN_KEY_LENGTH || key.length > MAX_NORMALIZED_LENGTH) return { isArtwork: false };
     if (ORDINARY_WORD_BLOCKLIST.has(key)) return { isArtwork: false };
@@ -118,7 +120,7 @@ export class CjkShoutSoundEffectClassifier implements IArtworkClassifier {
    * @returns Sound-effect match when the block is a CJK/Hangul sound-effect shout.
    */
   classify(block: OcrBlockDescriptor): ArtworkMatch {
-    if (!CJK_OR_HANGUL.test(block.text)) return { isArtwork: false };
+    if (block.inBubble || !CJK_OR_HANGUL.test(block.text)) return { isArtwork: false };
     return isOnomatopoeiaOrShout(block.text) ? { isArtwork: true, kind: 'sound-effect' } : { isArtwork: false };
   }
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeTypesetText, compactSpecialSymbols, isScanlatorWatermark, isThoughtBubbleTailOrnament, isStandaloneDigitOrOrnamentNoise, isStandaloneDigitOrParticleNoise, cleanStrayOcrArtifacts, isOnomatopoeiaOrShout, isNonLatinSource, hasNativeScriptForLang, stripTrailingWatermarkDebris, isStandaloneNoiseStroke, isComicLetteringFont, formatComicLetteringCasing, CJK_SCRIPT_REGEX, isUntranslatedEcho, isSourceScriptEcho } from './textCleaning';
+import { shortenScreams, sanitizeTypesetText, compactSpecialSymbols, isScanlatorWatermark, isThoughtBubbleTailOrnament, isStandaloneDigitOrOrnamentNoise, isStandaloneDigitOrParticleNoise, cleanStrayOcrArtifacts, isOnomatopoeiaOrShout, isNonLatinSource, hasNativeScriptForLang, stripTrailingWatermarkDebris, isStandaloneNoiseStroke, isComicLetteringFont, formatComicLetteringCasing, CJK_SCRIPT_REGEX, isUntranslatedEcho, isSourceScriptEcho } from './textCleaning';
 
 describe('textCleaning', () => {
   describe('isOnomatopoeiaOrShout (text_clean.rs:148 port)', () => {
@@ -39,6 +39,12 @@ describe('textCleaning', () => {
     });
   });
 
+  it('shortens a scream, and leaves words, numbers and Japanese alone', () => {
+    expect(shortenScreams('Gwaaaaaaaaaaaaaaaaaaaaaaa!!')).toBe('Gwaaaa!!');
+    expect(shortenScreams('Aaaaaaaaaaaah, noooooooo')).toBe('Aaaah, noooo');
+    for (const text of ['Ahhh, 1000000 yen', '\u3042\u3042\u3042\u3042\u3042\u3042\u3042', 'Weeee']) expect(shortenScreams(text)).toBe(text);
+  });
+
   describe('stripTrailingWatermarkDebris (text_clean.rs:503 port)', () => {
     it('cuts fused Latin watermark suffix from a native line', () => {
       const r = stripTrailingWatermarkDebris('别吵！colamanga.com', 'ja');
@@ -54,6 +60,7 @@ describe('textCleaning', () => {
 
     it('keeps normal dialogue untouched', () => {
       expect(stripTrailingWatermarkDebris('ここで待って…', 'ja')).toEqual({ text: 'ここで待って…', keepRatio: 1.0 });
+      for (const text of ['出口までの道400 !!', '来ます !!', '第12']) expect(stripTrailingWatermarkDebris(text, 'ja').text).toBe(text);
     });
   });
 

@@ -91,8 +91,20 @@ describe('OcrManager', () => {
       ];
       const result = await processLines(['にホン', '日本語'], polygons);
       expect(result.texts).toEqual(['日本語']);
-      expect(result.rawPolygons).not.toContainEqual(polygons[0]);
+      // Its ink goes with the word it belongs to; left alone it stood beside the translation.
+      expect(result.rawPolygons).toContainEqual(polygons[0]);
       expect(result.rawPolygons).toContainEqual(polygons[1]);
+    });
+
+    it('keeps the ink of ruby beside a word that is not erased', async () => {
+      // One kanji and nothing else is a piece of the drawing: it stays, and its ruby with it.
+      const polygons = [
+        [{ x: 142, y: 100 }, { x: 156, y: 100 }, { x: 156, y: 138 }, { x: 142, y: 138 }],
+        [{ x: 100, y: 100 }, { x: 140, y: 100 }, { x: 140, y: 140 }, { x: 100, y: 140 }],
+        [{ x: 500, y: 100 }, { x: 540, y: 100 }, { x: 540, y: 400 }, { x: 500, y: 400 }],
+      ];
+      const result = await processLines(['いと', '糸', 'それじゃこっちおいで'], polygons);
+      expect(result.rawPolygons).toEqual([polygons[2]]);
     });
 
     it.each(['left', 'below', 'overhanging'] as const)('keeps existing removal of %s ruby beside Kanji', async (placement) => {
@@ -199,6 +211,43 @@ describe('OcrManager', () => {
       // 2 of 3 lines confirm bucket 0, so the third column joins them instead of splitting.
       expect(result.texts).toHaveLength(1);
       expect(result.texts[0]).toContain('三列目');
+    });
+
+    /** Lines as [text, x, y, width, height, score], each with the balloon it lies in (-1: none). */
+    const read = (lines: [string, number, number, number, number, number][], balloons: number[]) => {
+      (PaddleOcrEngine as any).mockImplementationOnce(function () {
+        return {
+          init: vi.fn().mockResolvedValue(undefined),
+          recognize: vi.fn().mockResolvedValue({
+            texts: lines.map(([text]) => text), scores: lines.map((line) => line[5]), detectionScores: lines.map(() => 0.95),
+            polygons: lines.map(([, x, y, w, h]) => [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }]),
+            boxes: lines.map(([, x, y, w, h]) => ({ x, y, w, h })),
+          }),
+          destroy: vi.fn().mockResolvedValue(undefined),
+          isProviderCurrent: vi.fn().mockResolvedValue(true),
+        };
+      });
+      return ocrManager.processImage(new ArrayBuffer(1), 'v6-small', { pageWidth: 822, pageHeight: 1200 }, undefined,
+        { partitionLines: async (prepared: { text: string }[]) => prepared.map(({ text }) => balloons[lines.findIndex((line) => line[0] === text)]) });
+    };
+
+    it('keeps speech beside a huge sound effect that was read as a kanji', async () => {
+      const result = await read([['书', 414, 0, 149, 226, 0.2], ['なんだ', 372, 88, 35, 70, 1], ['貴様ア！！', 334, 90, 33, 87, 0.81]], [-1, 0, 0]);
+      expect(result.texts).toContain('なんだ貴様ア！！');
+    });
+
+    it('never says what stands for furigana nobody could read', async () => {
+      const result = await read([['ふりがな', 300, 500, 14, 40, 0.6], ['名前を書くと', 440, 500, 30, 180, 0.98]], [0, 1]);
+      expect(result.texts).toEqual(['名前を書くと']);
+    });
+
+    it('leaves lettering of the drawing out of the narration over it', async () => {
+      const result = await read([['その通りになる', 400, 500, 30, 200, 0.98], ['名前を書くと', 440, 500, 30, 180, 0.98],
+        ['written within', 300, 560, 200, 44, 0.95], ['時詳,死', 380, 640, 108, 28, 0.6]], [-1, -1, -1, -1]);
+      expect(result.texts).toContain('名前を書くとその通りになる');
+      const drawn = result.artwork!.map(({ index }) => result.texts[index]);
+      expect(drawn.sort()).toEqual(['written within', '時詳,死'].sort());
+      expect(result.rawPolygons).toHaveLength(2); // only the narration is erased
     });
 
     it('still splits a 1:1 weld so a stroke column cannot drag dialogue out of its balloon', async () => {

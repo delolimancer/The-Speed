@@ -118,6 +118,24 @@ interface LineReader { recognitor: any; dictionary: any; isKorean: boolean }
 /** When the Korean model could not be loaded (offline), it is not asked for again before this. */
 const KOREAN_RETRY_MS = 60_000;
 
+/** By how much of its thickness an empty line is widened on every side for another reading; negative: narrowed. */
+const EMPTY_LINE_MARGINS = [0.15, -0.1];
+const MIN_SQUARES_READ_AGAIN = 1.5;
+const MAX_LINES_READ_AGAIN = 6;
+const MIN_CONFIDENCE_READ_AGAIN = 0.6;
+
+/** A line's outline moved outward by a share of its thickness. */
+export function widened(polygon: { x: number; y: number }[], by: number): { x: number; y: number }[] {
+  const [a, b, , d] = polygon;
+  const along = { x: b.x - a.x, y: b.y - a.y };
+  const down = { x: d.x - a.x, y: d.y - a.y };
+  const [w, h] = [Math.hypot(along.x, along.y), Math.hypot(down.x, down.y)];
+  if (polygon.length !== 4 || w === 0 || h === 0) return polygon;
+  const step = by * Math.min(w, h);
+  const move = (p: { x: number; y: number }, u: number, v: number) => ({ x: p.x + step * (u * along.x / w + v * down.x / h), y: p.y + step * (u * along.y / w + v * down.y / h) });
+  return [move(polygon[0], -1, -1), move(polygon[1], 1, -1), move(polygon[2], 1, 1), move(polygon[3], -1, 1)];
+}
+
 export class PaddleOcrEngine implements IOcrEngine {
   private service: any = null;
   private customDetector: CustomPaddleDetector | null = null;
@@ -561,20 +579,41 @@ export class PaddleOcrEngine implements IOcrEngine {
         const lines = await this.readLines(sourceCanvas, polygons, usual);
         // Pictures without text, or with sound effects only, say nothing about the comic.
         this.expectsKorean = !lines.some(isClear);
-        return asAnswer(lines);
+        return asAnswer(await this.readEmptyLines(sourceCanvas, polygons, lines, usual));
       }
     }
 
     const lines = await this.readLines(sourceCanvas, polygons, usual);
     const probe = this.sourceLang ? [] : linesToProbe(lines, squares);
     const model = probe.length > 0 ? await this.koreanReader() : null;
-    if (!model) return asAnswer(lines);
+    if (!model) return asAnswer(await this.readEmptyLines(sourceCanvas, polygons, lines, usual));
     const korean = await read(probe, model);
-    if (!areKorean([...korean.values()])) return asAnswer(lines);
+    if (!areKorean([...korean.values()])) return asAnswer(await this.readEmptyLines(sourceCanvas, polygons, lines, usual));
     console.log('[PaddleOcrEngine] This page is Korean.');
     this.expectsKorean = true;
     for (const [i, line] of await read(every.filter((n) => !korean.has(n)), model)) korean.set(i, line);
     return asAnswer(every.map((i) => settle(korean.get(i)!, lines[i], squares[i])));
+  }
+
+  /**
+   * Reads the lines again that came back empty, cut out a little wider or narrower.
+   *
+   * About one line in a hundred, mostly short ones, gives nothing although it is plain to see: the reader is sensitive to
+   * where exactly the cut runs. When most lines are empty the page is in a script this reader does not know.
+   *
+   * @returns The lines, with what the second reading found.
+   */
+  private async readEmptyLines(sourceCanvas: any, polygons: { x: number; y: number }[][], read: ReadLine[], reader: LineReader): Promise<ReadLine[]> {
+    if (read.filter((line) => !line.text.trim()).length >= read.length / 2) return read;
+    const lines = read.slice();
+    for (const by of EMPTY_LINE_MARGINS) {
+      const empty = lines.flatMap((line, i) => (line.text.trim() || squaresOf(polygons[i]) < MIN_SQUARES_READ_AGAIN ? [] : [i])).slice(0, MAX_LINES_READ_AGAIN);
+      if (empty.length === 0) break;
+      const again = await this.readLines(sourceCanvas, empty.map((i) => widened(polygons[i], by)), reader);
+      again.forEach((line, k) => { if (line.text.trim() && line.confidence >= MIN_CONFIDENCE_READ_AGAIN) lines[empty[k]] = line; });
+      console.log(`[PaddleOcrEngine] ${empty.length} line(s) came back empty; cut out again: ${again.map((line, k) => `"${line.text}" ${line.confidence.toFixed(2)} at ${Math.round(polygons[empty[k]][0].x)},${Math.round(polygons[empty[k]][0].y)}`).join(', ')}.`);
+    }
+    return lines;
   }
 
   /** Reads lines with one model. */

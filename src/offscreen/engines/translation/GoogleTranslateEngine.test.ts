@@ -45,6 +45,25 @@ describe('GoogleTranslateEngine', () => {
     expect(calledUrl).toContain('q=%E3%81%93%E3%82%93%E3%81%AB%E3%81%A1%E3%81%AF');
   });
 
+  it('asks once more for a line that came back as it was, by itself', async () => {
+    const answers: Record<string, string> = { '\u9152\u304f\u3055 !!': 'Smells of sake!!', '\u3079\u3064\u306b': '\u3079\u3064\u306b' };
+    global.fetch = vi.fn().mockImplementation(async (url: string) => {
+      const asked = new URL(url).searchParams.get('q')!;
+      const answer = answers[asked] ?? 'Hello\n\n\u27e61\u27e7\n\n\u9152\u304f\u3055 !!\n\n\u27e62\u27e7\n\n\u3079\u3064\u306b\n\n\u27e63\u27e7\n\nNaruto';
+      return { ok: true, json: async () => [[[answer, '', null, null, 10]]] } as Response;
+    });
+    const result = await engine.translate(['\u3053\u3093\u306b\u3061\u306f', '\u9152\u304f\u3055 !!', '\u3079\u3064\u306b', 'Naruto'], 'auto', 'en');
+    expect(result).toEqual(['Hello', 'Smells of sake!!', '\u3079\u3064\u306b', 'Naruto']);
+    expect(global.fetch).toHaveBeenCalledTimes(3); // the page, and the two Japanese lines; a name in Latin letters is no question
+  });
+
+  it('does not ask again after a failure, when nothing was answered', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 429, statusText: 'Too Many Requests' } as Response);
+    expect(await engine.translate(['\u3053\u3093\u306b\u3061\u306f', '\u3079\u3064\u306b'], 'auto', 'en')).toEqual(['\u3053\u3093\u306b\u3061\u306f', '\u3079\u3064\u306b']);
+    expect(global.fetch).toHaveBeenCalledTimes(2); // one request, tried with both clients
+  });
+
   it('batches multiple text blocks into a single combined request using delimiters', async () => {
     await engine.init();
 

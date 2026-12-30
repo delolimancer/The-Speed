@@ -6,7 +6,8 @@
  * Lines are kept the way Koharu keeps text: only inside the regions the Koharu layout model labels
  * "text" (dialogue, narration). Background lettering, credits and onomatopoeia regions are not
  * recognized as text to translate. When the layout model finds no text region on a page, every
- * line is kept.
+ * line is kept. YOLO26s draws no regions around captions and narration outside balloons: such lines are told from
+ * sound effects by what they say (looseText.ts).
  *
  * The text regions also tell the line merger which lines belong together (`OcrResult.textRegions`).
  * Two fixes make them usable for that:
@@ -22,6 +23,8 @@ import { prepareBalloons } from '../koharu/balloonShapes';
 import { nativeEngine } from '../native/nativeEngine';
 import { sharedPixelsOfFile } from '../../utils/pagePixels';
 import { adoptAdjoiningLines, cutColumns, findRowGaps, hasInk, takeInBalloonLines, type LineShape } from './lineRegions';
+import { areColumnsOfOneText, isScrap, isSentence, isWorthReading, letterSize, squareLetters } from './looseText';
+import { BLURRED, isBlurredFurigana, isFurigana } from '../../utils/furigana';
 import { requestedKoharuProvider } from '../koharu/koharuOrt';
 
 type Quad = [[number, number], [number, number], [number, number], [number, number]];
@@ -41,6 +44,14 @@ const PARTS_MIN_COVER = 0.6;
 const MIN_PART_PX = 52;
 /** At most this many places of a page are read again for a missing row (about 30 to 150 ms each). */
 const MAX_ROWS_READ_AGAIN = 4;
+/** At most this many balloons of a page are read again because their text came in pieces (about 28 ms each). */
+const MAX_BALLOONS_READ_AGAIN = 4;
+/** OneOCR is less sure of a line than this when it read something else than what is there. */
+const DOUBTFUL_SCORE = 0.75;
+/** A letter by itself in a balloon is often half an answer ("\u3093" of "\u3046\u3093"); below this it is read again. */
+const SURE_LETTER_SCORE = 0.9;
+/** A second reading that lost more letters than this left something out. */
+const MIN_LETTERS_KEPT = 0.7;
 
 let shared: Promise<any> | null = null;
 
@@ -262,6 +273,115 @@ function splitAcrossRegions(line: OneOcrLine, regions: OcrBox[]): OneOcrLine[] {
   });
 }
 
+/** Whether the page is written from top to bottom; short lines say nothing about it. */
+function isUprightPage(lines: OneOcrLine[]): boolean {
+  const long = lines.filter((line) => squareLetters(line.text ?? '') >= 3).map((line) => boundingBox(imageFrameQuad(line.box)));
+  return long.filter((box) => box.h > box.w).length >= 0.6 * long.length;
+}
+
+/** A letter and the one under it stand closer than this share of their size, and in line within the other. */
+const STACKED_GAP_MAX = 0.7;
+const STACKED_SHIFT_MAX = 0.4;
+
+/** Furigana squeezed into one sign beside a kanji ("\u4ffa\u4e66" for "\u4ffa" with "\u304a\u308c"): the sign goes, its place stays in the box. */
+function withoutReadingBeside(line: OneOcrLine): OneOcrLine {
+  const [kanji, beside, ...more] = (line.words ?? []).filter((w) => w.box && (w.text ?? '').trim());
+  if (!beside || more.length > 0 || squareLetters(line.text) !== 2) return line;
+  const [a, b] = [kanji, beside].map((word) => boundingBox(imageFrameQuad(word.box as Quad)));
+  const isBeside = b.x > a.x + 0.6 * a.w && b.w <= 0.65 * a.w && Math.abs(b.y + b.h / 2 - (a.y + a.h / 2)) < 0.4 * a.h;
+  return isBeside ? { ...line, text: kanji.text, words: [kanji] } : line;
+}
+
+/**
+ * Puts the pieces of a short upright line together.
+ *
+ * OneOCR sometimes returns a column of two or three characters letter by letter ("\u4ffa" and "\u3082"). Each was then taken for a
+ * scrap of the drawing, or translated by itself.
+ *
+ * @param lines - Lines of the page.
+ * @param balloons - Balloon boxes: only pieces inside the same balloon belong together.
+ * @returns The lines, joined ones in place of their pieces.
+ */
+export function joinStackedCharacters(lines: OneOcrLine[], balloons: OcrBox[]): OneOcrLine[] {
+  if (!isUprightPage(lines)) return lines;
+  const boxOf = (line: OneOcrLine): OcrBox => boundingBox(imageFrameQuad(line.box));
+  const parts = lines.map((read) => {
+    const line = withoutReadingBeside(read);
+    const box = boxOf(line);
+    return { line, box, letters: squareLetters(line.text ?? ''), balloon: balloons.findIndex((b) => coverage(box, b) >= 0.7) };
+  });
+  const isPiece = (p: typeof parts[number]): boolean => p.balloon >= 0 && p.letters > 0 && (p.letters === 1 || p.box.h > p.box.w)
+    && !lines.some((other) => other !== p.line && isFurigana(p.line.text, p.box, other.text ?? '', boxOf(other)));
+  const pieces = new Set(parts.filter(isPiece));
+  for (let again = true; again;) {
+    again = false;
+    for (const upper of pieces) {
+      const size = upper.box.w;
+      const lower = [...pieces].find((p) => p !== upper && p.balloon === upper.balloon && Math.min(p.letters, upper.letters) <= 2
+        && Math.max(p.box.w, size) <= (p.letters === 1 || upper.letters === 1 ? 2.7 : 1.8) * Math.min(p.box.w, size) // one letter may be narrow
+        && Math.abs(p.box.x + p.box.w / 2 - (upper.box.x + size / 2)) <= STACKED_SHIFT_MAX * Math.max(p.box.w, size)
+        && p.box.y - (upper.box.y + upper.box.h) > -0.3 * size && p.box.y - (upper.box.y + upper.box.h) < STACKED_GAP_MAX * Math.max(p.box.w, size));
+      if (!lower) continue;
+      const x0 = Math.min(upper.box.x, lower.box.x);
+      const x1 = Math.max(upper.box.x + size, lower.box.x + lower.box.w);
+      const y1 = lower.box.y + lower.box.h;
+      const score = (scoreOf(upper.line) * upper.letters + scoreOf(lower.line) * lower.letters) / (upper.letters + lower.letters);
+      const line: OneOcrLine = {
+        text: upper.line.text.trim() + lower.line.text.trim(), score, words: [...(upper.line.words ?? []), ...(lower.line.words ?? [])],
+        box: [[x0, upper.box.y], [x1, upper.box.y], [x1, y1], [x0, y1]],
+      };
+      pieces.delete(upper);
+      pieces.delete(lower);
+      parts.splice(parts.indexOf(lower), 1);
+      const joined = { line, box: { x: x0, y: upper.box.y, w: x1 - x0, h: y1 - upper.box.y }, letters: upper.letters + lower.letters, balloon: upper.balloon };
+      parts[parts.indexOf(upper)] = joined;
+      pieces.add(joined);
+      again = true;
+      break;
+    }
+  }
+  return parts.map(({ line }) => line);
+}
+
+/**
+ * How much speaks against the reading of a balloon: letters standing alone, lines OneOCR is not sure of, and on a page of
+ * upright text lines from left to right.
+ *
+ * On a whole page small upright text with furigana is sometimes taken apart, or read across its columns; the balloon by
+ * itself is read right. `letters` counts what was read, furigana aside.
+ */
+export function troubleIn(lines: OneOcrLine[], isUpright: boolean): { trouble: number; letters: number } {
+  const shapes = lines.map((line) => ({ line, text: line.text ?? '', box: boundingBox(imageFrameQuad(line.box)) }));
+  const spoken = shapes.filter((a) => !shapes.some((b) => a !== b && isReadingOf(a.line, a.box, b.text, b.box)));
+  let trouble = 0;
+  let letters = 0;
+  for (const { line, text, box } of spoken) {
+    const own = squareLetters(text);
+    letters += own;
+    if (!/[\u3040-\u30ff\u3400-\u9fff]/.test(text)) continue;
+    if (own === 1 ? (spoken.length > 1 || sureness(line) < SURE_LETTER_SCORE) && !/[^\p{L}\p{N}\s]/u.test(text) : sureness(line) < DOUBTFUL_SCORE || (isUpright && box.w > box.h)) trouble++;
+  }
+  return { trouble, letters };
+}
+
+/** Whether a line is the furigana of a word in another line, read or not. */
+function isReadingOf(line: OneOcrLine, box: OcrBox, baseText: string, base: OcrBox): boolean {
+  return isFurigana(line.text ?? '', box, baseText, base) || (sureness(line) < DOUBTFUL_SCORE && isBlurredFurigana(box, baseText, base));
+}
+
+/** How sure OneOCR is of the letters themselves. The score of a line can be 0.98 for one that is half wrong; this is 0.73 then. */
+function sureness(line: OneOcrLine): number {
+  const confs = (line.words ?? []).map((w) => w.conf).filter((c) => Number.isFinite(c));
+  return Math.min(scoreOf(line), confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 1);
+}
+
+/** OneOCR's score of a line. */
+function scoreOf(line: OneOcrLine): number {
+  if (typeof line.score === 'number') return line.score;
+  const confs = (line.words ?? []).map((w) => w.conf).filter((c) => Number.isFinite(c));
+  return confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 1;
+}
+
 function lineShape(line: OneOcrLine): LineShape {
   const words = (line.words ?? []).filter((w) => w.box && (w.text ?? '').trim());
   return {
@@ -355,10 +475,13 @@ export function encodeBmp24(image: { width: number; height: number; data: Uint8C
  */
 function lineStackRegions(lines: OneOcrLine[], regions: OcrBox[]): OcrBox[] {
   const outside: OcrBox[] = [];
+  const readings = new Map<OcrBox, OneOcrLine>();
   for (const line of lines) {
     if (!(line.text ?? '').trim()) continue;
     const box = boundingBox(imageFrameQuad(line.box));
-    if (regionOf(box, regions) < 0) outside.push(box);
+    if (regionOf(box, regions) >= 0) continue;
+    outside.push(box);
+    readings.set(box, line);
   }
   const n = outside.length;
   if (n < 2) return [];
@@ -375,7 +498,7 @@ function lineStackRegions(lines: OneOcrLine[], regions: OcrBox[]): OcrBox[] {
   };
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      if (stacked(outside[i], outside[j])) parent[find(i)] = find(j);
+      if (stacked(outside[i], outside[j]) || areColumnsOfOneText(outside[i], outside[j])) parent[find(i)] = find(j);
     }
   }
   const groups = new Map<number, OcrBox[]>();
@@ -386,6 +509,7 @@ function lineStackRegions(lines: OneOcrLine[], regions: OcrBox[]): OcrBox[] {
   const out: OcrBox[] = [];
   for (const group of groups.values()) {
     if (group.length < 2) continue;
+    if (group.every((b) => b.h >= 1.5 * b.w) && !isSentence(group.map((b) => ({ text: readings.get(b)!.text, score: sureness(readings.get(b)!) })))) continue; // sound effects side by side
     const x0 = Math.min(...group.map((b) => b.x));
     const y0 = Math.min(...group.map((b) => b.y));
     const x1 = Math.max(...group.map((b) => b.x + b.w));
@@ -478,6 +602,34 @@ export class OneOcrEngine implements IOcrEngine {
     return found;
   }
 
+  /** Balloons whose text came in pieces, read again one by one; the better reading stays (see troubleIn). */
+  private async readBrokenBalloons(lines: OneOcrLine[], balloons: OcrBox[], decoded: Promise<ImageData>): Promise<OneOcrLine[]> {
+    const boxes = new Map(lines.map((line) => [line, boundingBox(imageFrameQuad(line.box))]));
+    const isUpright = isUprightPage(lines);
+    const broken = balloons
+      .map((balloon) => ({ balloon, own: lines.filter((line) => coverage(boxes.get(line)!, balloon) >= 0.7) }))
+      .map((b) => ({ ...b, ...troubleIn(b.own, isUpright) }))
+      .filter(({ trouble }) => trouble > 0)
+      .sort((a, b) => b.trouble - a.trouble)
+      .slice(0, MAX_BALLOONS_READ_AGAIN);
+    if (broken.length === 0) return lines;
+    const image = await decoded;
+    let out = lines;
+    for (const { balloon, own, trouble, letters } of broken) {
+      const read = await this.readPart(image, balloon).catch((error) => {
+        console.warn('[OneOcrEngine] A balloon could not be read again:', error); // the page itself was read
+        return [];
+      });
+      const again = read.filter((line) => (line.text ?? '').trim() && coverage(boundingBox(imageFrameQuad(line.box)), balloon) >= 0.7);
+      const now = troubleIn(again, isUpright);
+      const isBetter = now.trouble < trouble && now.letters >= MIN_LETTERS_KEPT * letters && own.some((line) => out.includes(line));
+      const say = (some: OneOcrLine[]): string => some.map((line) => `${line.text}(${sureness(line).toFixed(2)})`).join(' / ') || 'nothing';
+      console.log(`[OneOcrEngine] A balloon came in pieces: "${say(own)}"; read again: "${say(again)}"${isBetter ? '' : ', not better'}.`);
+      if (isBetter) out = [...out.filter((line) => !own.includes(line)), ...again];
+    }
+    return out;
+  }
+
   async recognize(imageBuffer: ArrayBuffer, _sourceLang?: string, everyLine = false): Promise<OcrResult> {
     const t = performance.now();
     let layout: KoharuLayoutResult | null = null;
@@ -551,7 +703,8 @@ export class OneOcrEngine implements IOcrEngine {
         keepRegions.splice(0, keepRegions.length, ...cut.regions, ...keepExtra);
       }
     }
-    const page = raw.lines.filter((line) => (line.text ?? '').trim());
+    const balloonBoxes = (layout?.detections ?? []).filter((d) => d.label === 'bubble').map((d) => d.box);
+    const page = joinStackedCharacters(await this.readBrokenBalloons(raw.lines.filter((line) => (line.text ?? '').trim()), balloonBoxes, decoded), balloonBoxes);
     if (KOHARU_LAYOUT_BUBBLES_HOLD_TEXT) {
       const blocks = [...keepRegions, ...lineStackRegions(page, keepRegions)];
       page.push(...await this.readSkippedRows(page, blocks, decoded));
@@ -574,9 +727,8 @@ export class OneOcrEngine implements IOcrEngine {
     });
     let adopted = 0;
     if (KOHARU_LAYOUT_BUBBLES_HOLD_TEXT && textRegions.length > 0) {
-      const balloons = layout!.detections.filter((d) => d.label === 'bubble').map((d) => d.box);
-      const grown = adoptAdjoiningLines(textRegions, lines.map(lineShape), balloons);
-      const spoken = takeInBalloonLines(grown.regions, lines.map(lineShape), balloons);
+      const grown = adoptAdjoiningLines(textRegions, lines.map(lineShape), balloonBoxes);
+      const spoken = takeInBalloonLines(grown.regions, lines.map(lineShape), balloonBoxes);
       adopted = grown.adopted + spoken.taken;
       keepRegions.splice(0, textRegions.length, ...spoken.regions);
       textRegions.splice(0, textRegions.length, ...spoken.regions);
@@ -599,24 +751,38 @@ export class OneOcrEngine implements IOcrEngine {
     }
     textRegions.push(...stackRegions);
     keepRegions.push(...stackRegions);
-    for (const line of lines) {
-      const text = (line.text ?? '').trim();
-      if (!text) continue;
+    const all = lines.map((line) => {
       const polygon = imageFrameQuad(line.box);
-      const box = boundingBox(polygon);
-      if (!everyLine && keepRegions.length > 0 && regionOf(box, keepRegions) < 0) {
+      return { line, text: (line.text ?? '').trim(), polygon, box: boundingBox(polygon), score: scoreOf(line), sure: sureness(line) };
+    }).filter(({ text }) => text);
+    const isInside = (box: OcrBox): boolean => everyLine || keepRegions.length === 0 || regionOf(box, keepRegions) >= 0;
+    const sizes = all.filter(({ text, box }) => isInside(box) && text.length > 1).map(letterSize).sort((a, b) => a - b);
+    const isSquare = all.filter(({ text }) => squareLetters(text) > 0).length >= all.length / 2;
+    const isUpright = isUprightPage(lines);
+    const isDrawn = (line: typeof all[number]): boolean => isSquare && !everyLine && !balloonBoxes.some((balloon) => coverage(line.box, balloon) >= 0.7)
+      && isScrap({ ...line, score: line.sure }, isUpright);
+    const wanted = new Set(all.filter((line) => !isDrawn(line) && (isInside(line.box) || isWorthReading({ ...line, score: line.sure }, sizes[sizes.length >> 1] ?? 0, layout?.width ?? Infinity, isSquare))));
+    // The reading of a word that is translated goes with it.
+    for (const line of all) {
+      const base = [...wanted].find((other) => other !== line && isReadingOf(line.line, line.box, other.text, other.box));
+      if (!base) continue;
+      if (!isFurigana(line.text, line.box, base.text, base.box)) line.text = BLURRED;
+      wanted.add(line);
+    }
+    const captions = all.filter((line) => wanted.has(line) && !isInside(line.box)).length;
+    for (const line of all) {
+      const { text, polygon, box, score } = line;
+      if (!wanted.has(line)) {
         dropped++;
-        droppedLines.push(`"${text}" ${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.w)}x${Math.round(box.h)}`);
+        droppedLines.push(`"${text}" ${line.sure.toFixed(2)} ${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.w)}x${Math.round(box.h)}`);
         continue;
       }
-      const confs = (line.words ?? []).map((w) => w.conf).filter((c) => Number.isFinite(c));
-      const score = typeof line.score === 'number' ? line.score : confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 1;
       texts.push(text);
       boxes.push(box);
       scores.push(score);
       polygons.push(polygon);
     }
-    console.log(`[OneOcrEngine] ${page.length} OneOCR line(s), ${texts.length} kept in ${textRegions.length} Koharu text region(s)${bubbleRegions ? ` + ${bubbleRegions} balloon(s) without one` : ''}${stackRegions.length ? ` (${stackRegions.length} from line stacks)` : ''}${nested ? ` (${nested} nested dropped)` : ''}, ${dropped} outside${split ? `, ${split} split across regions` : ''}${columnCuts ? `, ${columnCuts} region(s) cut into columns` : ''}${adopted ? `, ${adopted} adjoining line(s) taken in` : ''}; ${tOcr.toFixed(0)} ms (OneOCR ${msOneOcr.toFixed(0)}, layout ${msLayout.toFixed(0)}).`);
+    console.log(`[OneOcrEngine] ${page.length} OneOCR line(s), ${texts.length} kept in ${textRegions.length} Koharu text region(s)${bubbleRegions ? ` + ${bubbleRegions} balloon(s) without one` : ''}${stackRegions.length ? ` (${stackRegions.length} from line stacks)` : ''}${nested ? ` (${nested} nested dropped)` : ''}, ${dropped} outside${split ? `, ${split} split across regions` : ''}${columnCuts ? `, ${columnCuts} region(s) cut into columns` : ''}${adopted ? `, ${adopted} adjoining line(s) taken in` : ''}${captions ? `, ${captions} caption line(s) outside them kept` : ''}; ${tOcr.toFixed(0)} ms (OneOCR ${msOneOcr.toFixed(0)}, layout ${msLayout.toFixed(0)}).`);
     if (droppedLines.length) console.log(`[OneOcrEngine] outside every text region: ${droppedLines.join(' | ')}`);
     return { texts, boxes, scores, detectionScores: scores.map(() => 1), polygons, textRegions: textRegions.length > 0 ? textRegions : undefined };
   }

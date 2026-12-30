@@ -64,6 +64,9 @@ export const BOX_TRANSLATION_OPPOSING_SHRINK_TOLERANCE_RATIO = 0.5;
  */
 export const LOBE_MIN_CENTER_SHIFT_HEIGHT_RATIO = 0.35;
 
+/** Columns whose tops differ by less than this share of a letter begin at the same height. */
+const SAME_TOP_RATIO = 0.5;
+
 export function polygonThickness(poly: { x: number; y: number }[]): number {
   if (poly.length >= 4) {
     const dx01 = poly[1].x - poly[0].x;
@@ -266,7 +269,8 @@ export function clusterLinesIntoUtterances(
             endsWithTerm &&
             isLobeShift &&
             Math.abs(centerShiftY) >= minCenterShift &&
-            (topStagger >= 15 || botStagger >= 25 || (overlapY <= 0 && vertGap >= Math.max(6.0, medianTh * 0.45)));
+            // Columns that begin at the same height are one text, however much longer the next one is.
+            (topStagger >= 15 || (botStagger >= 25 && Math.abs(topStagger) >= medianTh * SAME_TOP_RATIO) || (overlapY <= 0 && vertGap >= Math.max(6.0, medianTh * 0.45)));
 
           // 2b. Staggered box/lobe translation WITHOUT terminal punctuation (concordant translation:
           // handles multi-box continuous sentences where top and bottom translate in the same direction,

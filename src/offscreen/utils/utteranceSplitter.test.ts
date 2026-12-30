@@ -294,6 +294,15 @@ describe('utteranceSplitter', () => {
       expect(result[1][0].text).toBe('上側に続くセリフ');
     });
 
+    it('keeps columns that begin at the same height together, also after a mark (measured on two real pages)', () => {
+      const column = (id: number, text: string, x: number, y: number, w: number, h: number) =>
+        ({ id, text, polygon: [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }] });
+      const what = [column(0, '\u4f55\u3060!?', 397, 223, 28, 76), column(1, '\u4f55\u306e\u30de\u30cd\u3060 !?', 357, 224, 30, 152)];
+      expect(clusterLinesIntoUtterances(what, true, true)).toHaveLength(1);
+      const trouble = [column(0, '\u3053\u308c\u306f\u91cd\u5927\u554f\u984c', 108, 957, 15, 105), column(1, '\u306b\u306a\u308b\u3088\u2026', 91, 956, 17, 81), column(2, '\u3072\u3069\u3044\u4e8b\u3057\u3066\u304f\u308c\u305f\u306a', 69, 955, 17, 151)];
+      expect(clusterLinesIntoUtterances(trouble, true, true)).toHaveLength(1);
+    });
+
     it('splits conjoined figure-8 double bubble with vertical overlap when line ends with terminal punctuation', () => {
       // Top lobe (right): '……我知道了！' (y: 599..714)
       // Bottom lobe (left): '但是千万不要勉强自己！' (y: 625..818)

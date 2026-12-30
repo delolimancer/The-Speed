@@ -1,11 +1,15 @@
 import type { ITranslationEngine } from './BaseEngine';
 import { translationRequestSent } from './preconnect';
+import { isSourceScriptEcho, isUntranslatedEcho } from '../../../shared/utils/textCleaning';
 
 /**
  * Maximum character limit for a single Google Translate GTX request chunk.
  * Keeps payloads safely below Google Translate's ~2000 character web limit.
  */
 const MAX_CHUNK_CHAR_LIMIT = 1800;
+
+/** At most this many lines of a page are asked for again, one by one, when Google hands them back as they were. */
+const MAX_ASKED_AGAIN = 4;
 
 /** Maximum wait before one Google client attempt yields to fallback handling. */
 const GOOGLE_TRANSLATE_TIMEOUT_MS = 8_000;
@@ -88,6 +92,7 @@ export class GoogleTranslateEngine implements ITranslationEngine {
     console.log(`[GoogleTranslateEngine] Formatted ${texts.length} texts into ${chunks.length} batch HTTP chunk(s).`);
 
     const finalResults: string[] = new Array(texts.length);
+    const answered = new Set<number>(); // by Google, not filled in after a failure
 
     // Native variant (speed): the chunks of a page are independent requests; they go out together.
     await Promise.all(chunks.map(async (chunk) => {
@@ -100,6 +105,7 @@ export class GoogleTranslateEngine implements ITranslationEngine {
         if (parts.length === chunk.indices.length) {
           chunk.indices.forEach((originalIndex, partIndex) => {
             finalResults[originalIndex] = parts[partIndex];
+            answered.add(originalIndex);
           });
         } else {
           // Defensive Fallback: If Google dropped or modified delimiters, translate each text individually
@@ -120,6 +126,17 @@ export class GoogleTranslateEngine implements ITranslationEngine {
           finalResults[idx] = texts[idx];
         });
       }
+    }));
+
+    // Among many lines Google sometimes hands a short one back as it was; asked by itself it is translated.
+    const isBack = (text: string, answer: string): boolean => /[^\p{Script=Latin}\P{L}]/u.test(text) && !/^(zh|ja|ko)/i.test(targetLang)
+      && (isUntranslatedEcho(text, answer, targetLang) || isSourceScriptEcho(text, answer, targetLang));
+    const back = [...answered].filter((index) => isBack(texts[index], finalResults[index])).slice(0, MAX_ASKED_AGAIN);
+    await Promise.all(back.map(async (index) => {
+      const answer = await this.translateSingle(texts[index], sourceLang, targetLang).catch(() => '');
+      const isBetter = answer.trim() !== '' && !isBack(texts[index], answer);
+      console.log(`[GoogleTranslateEngine] "${texts[index]}" came back as it was; asked again: "${answer}"${isBetter ? '' : ', kept'}.`);
+      if (isBetter) finalResults[index] = answer;
     }));
 
     return finalResults;

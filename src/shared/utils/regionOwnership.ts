@@ -25,6 +25,9 @@ const COLUMN_CONTAINMENT_RATIO = 0.6;
 /** How many columns a container must swallow before it can be considered a bogus whole-balloon read. */
 const MIN_CONTAINED_COLUMNS = 2;
 
+/** Real columns fill the box around them. Two spots of a pattern, read as signs, say nothing against the line they lie on. */
+const MIN_CONTAINED_COVER = 0.25;
+
 /** Length of the text run used to prove a container read agrees with its contents. */
 const SHARED_RUN_LENGTH = 3;
 
@@ -90,6 +93,8 @@ export function findBogusContainerIndices(regions: readonly RegionCandidate[]): 
     }
 
     if (contained.length < MIN_CONTAINED_COLUMNS) continue;
+    const covered = contained.reduce((sum, index) => sum + regions[index].box.width * regions[index].box.height, 0);
+    if (covered < MIN_CONTAINED_COVER * containerArea) continue;
     if (contained.some((index) => sharesTextRun(normalized[i], normalized[index]))) continue;
     const containedLength = contained.reduce((sum, index) => sum + normalized[index].length, 0);
     if (normalized[i].length > containedLength) continue;

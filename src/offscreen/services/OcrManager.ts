@@ -7,11 +7,13 @@ import { Quadrilateral, Graph, calculateBoundingBox, computeMinAreaRect, polygon
 import { onlyAcross, withoutCutLines, withoutHandledLines } from '../utils/cutLines';
 import { koharuLayout } from '../engines/koharu/KoharuLayout';
 import { sharedPixelsOfFile } from '../utils/pagePixels';
+import { BLURRED, isFurigana as isReadingOf } from '../utils/furigana';
+import { isScrap, squareLetters } from '../engines/ocr/looseText';
 import { clusterLinesIntoUtterances } from '../utils/utteranceSplitter';
 import { findBogusContainerIndices } from '../../shared/utils/regionOwnership';
 import { defaultArtworkClassifier } from '../../shared/sfx/SoundEffectClassifier';
 import { FREE_TEXT_BUCKET } from './PageBubbleOwnership';
-import type { ArtworkKind, IArtworkClassifier, OcrBlockDescriptor } from '../../shared/sfx/ArtworkClassifier';
+import type { ArtworkKind, ArtworkMatch, IArtworkClassifier, OcrBlockDescriptor } from '../../shared/sfx/ArtworkClassifier';
 import { DEFAULT_SFX_POLICY, isPreservedArtwork, resolveSfxPolicyStrategy, type SfxPolicyId } from '../../shared/sfx/sfxPolicy';
 import {
   isScanlatorWatermark,
@@ -112,6 +114,14 @@ export function layoutTextRegionOf(polygon: { x: number; y: number }[], regions:
     }
   });
   return best;
+}
+
+/** A word must be read at least this surely to have furigana. */
+const MIN_WORD_SCORE = 0.5;
+
+/** Japanese or Chinese written from top to bottom. */
+function isUprightText(quad: Quadrilateral, text: string): boolean {
+  return quad.direction === 'v' && /[\u3040-\u30ff\u3400-\u9fff]/.test(text);
 }
 
 function isVerticalTextColumn(box: { width: number; height: number }): boolean {
@@ -790,6 +800,9 @@ export class OcrManager {
       }
     }
 
+    // Furigana left out of the text, each with the box of the line it stands beside: erased together with that line.
+    const furigana: { polygon: Point2D[]; base: { x: number; y: number; width: number; height: number } }[] = [];
+
     // Stage 1: Cotrans Noise Filtering (area > 16, non-empty text, and isValuableText - manga_translator.py)
     const validIndices: number[] = [];
     for (const i of universe) {
@@ -889,13 +902,23 @@ export class OcrManager {
         const hasKanji = (str: string) => /[\u4e00-\u9faf]/.test(str);
 
         // Kana/Latin or misrecognized bases are intentionally insufficient evidence to delete text.
-        if (hasKanji(txt) || !isKanaOnly(txt) || !hasKanji(rawTexts[j])) continue;
+        if (hasKanji(txt) || !hasKanji(rawTexts[j])) continue;
+        // Nor is a large sound effect misread as a kanji a word that could have furigana.
+        if ((rawScores[j] ?? 1) < MIN_WORD_SCORE && squareLetters(rawTexts[j]) < 2) continue;
 
         const poly2 = rawPolygons[j];
         if (!poly2 || poly2.length < 3) continue;
         const b2 = calculateBoundingBox(poly2);
         const fs2 = Math.min(b2.width, b2.height);
 
+        if (isReadingOf(txt, { x: b1.x, y: b1.y, w: b1.width, h: b1.height }, rawTexts[j], { x: b2.x, y: b2.y, w: b2.width, h: b2.height })) {
+          isFurigana = true;
+          furigana.push({ polygon: poly, base: b2 });
+          console.log(`[OcrManager] Filtered out Furigana "${txt}" of "${rawTexts[j]}"`);
+          break;
+        }
+
+        if (!isKanaOnly(txt)) continue; // the older rule below takes no line with a mark in it
         // If main CJK line j is significantly larger than CJK line i (fs1 < 0.45 * fs2) and runs parallel right next to it
         if (fs1 < 0.45 * fs2) {
           const isBothV = b1.height > b1.width * 1.2 && b2.height > b2.width * 1.2;
@@ -923,7 +946,7 @@ export class OcrManager {
         }
       }
 
-      if (isFurigana) continue;
+      if (isFurigana || txt === BLURRED) continue; // that mark is never text, also when its word is gone
 
       validIndices.push(i);
     }
@@ -1109,12 +1132,22 @@ export class OcrManager {
     // The merge graph may only connect lines that share an owner, so a line sitting outside a
     // balloon can never be welded onto a balloon's dialogue. Undefined = one bucket (disabled
     // tier and every caller that does not supply a partitioner).
-    const buckets = options?.partitionLines
-      ? this.applyComponentOwnership(
-          workingQuads,
-          await this.resolveLineBuckets(workingQuads, workingTexts, workingScores, options.partitionLines),
-        )
+    const ownBuckets = options?.partitionLines
+      ? await this.resolveLineBuckets(workingQuads, workingTexts, workingScores, options.partitionLines)
       : undefined;
+    const buckets = ownBuckets && this.applyComponentOwnership(workingQuads, ownBuckets.slice());
+
+    // Lettering of the drawing itself on a Japanese page: never part of a speech, and left as drawn.
+    const square = workingTexts.map((text) => squareLetters(text) > 0);
+    const scraps = new Set<number>();
+    if (buckets && square.filter(Boolean).length >= square.length / 2) {
+      const long = workingQuads.filter((_, i) => squareLetters(workingTexts[i]) >= 3);
+      const isUpright = long.length > 0 && this.majorityDirection(long) === 'v';
+      workingQuads.forEach((quad, i) => {
+        const box = { x: quad.aabb.x, y: quad.aabb.y, w: quad.aabb.width, h: quad.aabb.height };
+        if (buckets[i] === FREE_TEXT_BUCKET && isScrap({ text: workingTexts[i], score: workingScores[i] ?? 1, box }, isUpright)) scraps.add(i);
+      });
+    }
 
     // Layout text regions (Koharu RF-DETR "text", one per speech): lines in different regions never
     // merge. Two speeches written side by side in one balloon used to merge through a line the OCR
@@ -1132,7 +1165,11 @@ export class OcrManager {
       for (let j = i + 1; j < workingQuads.length; j++) {
         // Ownership gate: never connect lines with different owners.
         if (buckets && buckets[i] !== buckets[j]) continue;
-        if (lineRegions && lineRegions[i] >= 0 && lineRegions[j] >= 0 && lineRegions[i] !== lineRegions[j]) continue;
+        if (scraps.has(i) || scraps.has(j)) continue;
+        // The layout model draws a region around each column of upright text; inside one balloon the rules below know better.
+        // Both must lie in it themselves: a scream beside a narration belongs to it by neighbourhood only.
+        const areColumns = ownBuckets && ownBuckets[i] !== FREE_TEXT_BUCKET && ownBuckets[i] === ownBuckets[j] && isUprightText(workingQuads[i], workingTexts[i]) && isUprightText(workingQuads[j], workingTexts[j]);
+        if (!areColumns && lineRegions && lineRegions[i] >= 0 && lineRegions[j] >= 0 && lineRegions[i] !== lineRegions[j]) continue;
         if (quadrilateralCanMergeRegion(workingQuads[i], workingQuads[j], 1.9, 2, 1, 3, 2, 1.3)) {
           mergeGraph.addEdge(i, j);
           continue;
@@ -1323,6 +1360,9 @@ export class OcrManager {
       finalBoxes, finalTexts, finalFontSizes, finalLineCounts,
     );
     const artwork: { index: number; kind: ArtworkKind }[] = [];
+    const lineSizes = workingQuads.map((quad) => quad.font_size).sort((a, b) => a - b);
+    const usualSize = lineSizes[lineSizes.length >> 1] || 1;
+    const bubbleOf = (index: number): number => buckets?.[validFinalGroups[rows[index]]?.[0]] ?? FREE_TEXT_BUCKET;
     finalTexts.forEach((text, index) => {
       // Ownership evidence for the classifiers: a block whose lines are balloon-owned is
       // dialogue context, which vetoes script-noise heuristics on short in-bubble text.
@@ -1337,8 +1377,10 @@ export class OcrManager {
         lineCount: finalLineCounts[index],
         score: finalScores[index],
         inBubble,
+        letterRatio: finalFontSizes[index] ? finalFontSizes[index] / usualSize : undefined,
+        isAloneInBubble: inBubble && finalTexts.every((_, other) => other === index || bubbleOf(other) !== bubbleOf(index)),
       };
-      const match = this.artworkClassifier.classify(block);
+      const match: ArtworkMatch = groupIndices?.some((idx) => scraps.has(idx)) ? { isArtwork: true, kind: 'fragment' } : this.artworkClassifier.classify(block);
       if (match.isArtwork && match.kind) artwork.push({ index, kind: match.kind });
     });
     if (artwork.length > 0) {
@@ -1370,6 +1412,11 @@ export class OcrManager {
           maskPolygons.push(workingQuads[idx].pts);
         }
       }
+    }
+    const erased = maskPolygons.map((polygon) => calculateBoundingBox(polygon));
+    for (const { polygon, base } of furigana) {
+      const centre = { x: base.x + base.width / 2, y: base.y + base.height / 2 };
+      if (erased.some((box) => centre.x > box.x && centre.x < box.x + box.width && centre.y > box.y && centre.y < box.y + box.height)) maskPolygons.push(polygon);
     }
 
     return {

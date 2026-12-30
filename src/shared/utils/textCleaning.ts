@@ -485,13 +485,22 @@ export function stripTrailingWatermarkDebris(text: string, lang?: string): { tex
   if (lastIdx >= 0 && lastIdx < chars.length - 1) {
     let suffix = chars.slice(lastIdx + 1).join('');
     suffix = suffix.replace(/^[·._\-| /\\:]+/, '').trim();
-    const isLatinDebris = suffix.length >= 2 && /^[\x00-\x7F]+$/.test(suffix);
+    // A watermark has letters: "400 !!" at the end of a line belongs to the sentence.
+    const isLatinDebris = suffix.length >= 2 && /^[\x00-\x7F]+$/.test(suffix) && /[a-z]{2}/i.test(suffix);
     if (isLatinDebris) {
       return { text: chars.slice(0, lastIdx + 1).join(''), keepRatio: (lastIdx + 1) / totalChars };
     }
   }
 
   return { text, keepRatio: 1.0 };
+}
+
+/**
+ * Shortens screams a translator spelled out ("Gwaaaaaaaaaaaaaaaaaaaaaaa"): one word that long fits a balloon only in tiny
+ * letters, or runs across the page.
+ */
+export function shortenScreams(text: string): string {
+  return text.replace(/([\p{Script=Latin}\p{Script=Cyrillic}])\1{4,}/giu, (run) => run.slice(0, 4));
 }
 
 /**

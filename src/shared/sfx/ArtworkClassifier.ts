@@ -46,6 +46,10 @@ export interface OcrBlockDescriptor {
    * short dialogue as artwork.
    */
   readonly inBubble?: boolean;
+  /** Whether it is the only block of its balloon. A lone letter there is an answer ("え"), not a piece of a sentence. */
+  readonly isAloneInBubble?: boolean;
+  /** Letter size relative to the usual line of the page. */
+  readonly letterRatio?: number;
 }
 
 /** Outcome of classifying one block. */
@@ -82,6 +86,13 @@ const DISPLAY_LETTERING_RATIO = 2.0;
 
 /** Longest block, in glyphs, that can be dismissed as a bare drawing fragment. */
 const MAX_FRAGMENT_GLYPHS = 2;
+
+/** A lone glyph in a balloon must be read at least this surely to count as speech; two of them need less. */
+const MIN_ANSWER_SCORE = 0.8;
+const MIN_SHORT_ANSWER_SCORE = 0.6;
+/** Beside other text of the balloon it must also be as large as the text of the page: smaller ones are furigana. */
+const MIN_WORD_SCORE = 0.85;
+const MIN_WORD_SIZE = 0.7;
 
 /** Longest OCR-noise block, in glyphs, that can be dismissed as a misread of the drawing. */
 const MAX_LATIN_NOISE_GLYPHS = 8;
@@ -131,6 +142,8 @@ export class BareFragmentArtworkClassifier implements IArtworkClassifier {
     // low-confidence two-glyph fragments stay artwork; the confidence gate only rescues the
     // high-confidence case, so brush strokes read as text are still preserved.
     if (glyphs.length === 2 && block.score !== undefined && block.score >= 0.8) return NO_MATCH;
+    if (block.isAloneInBubble && (block.score ?? 0) >= (glyphs.length === 1 ? MIN_ANSWER_SCORE : MIN_SHORT_ANSWER_SCORE)) return NO_MATCH;
+    if (block.inBubble && (block.score ?? 0) >= (glyphs.length === 1 ? MIN_WORD_SCORE : MIN_SHORT_ANSWER_SCORE) && (block.letterRatio ?? 1) >= MIN_WORD_SIZE) return NO_MATCH;
     return hasCjkGlyph ? { isArtwork: true, kind: 'fragment' } : NO_MATCH;
   }
 }
@@ -163,6 +176,8 @@ export class LatinNoiseArtworkClassifier implements IArtworkClassifier {
     const digits = glyphs.filter((glyph) => /\d/.test(glyph));
     const others = glyphs.length - letters.length - digits.length - cjkCount;
     if (letters.length === 0 && digits.length === 0) return NO_MATCH;
+    // A number with its counter ("1\u4eba", "3\u5e74") is text.
+    if (letters.length === 0 && cjkCount === 1 && (block.score ?? 0) >= MIN_ANSWER_SCORE) return NO_MATCH;
     // Punctuation-dense debris (`//`, `--`, `..`) is not language either.
     if (others > letters.length + digits.length) return NO_MATCH;
     // Inside a balloon, a short no-digit Latin block is real dialogue (`OK`, `No`), not
@@ -193,7 +208,7 @@ export class DisplayLetteringArtworkClassifier implements IArtworkClassifier {
    * @returns Display-lettering match when the ratio clears the measured threshold.
    */
   classify(block: OcrBlockDescriptor): ArtworkMatch {
-    if (block.glyphRatio === undefined) return NO_MATCH;
+    if (block.glyphRatio === undefined || block.inBubble) return NO_MATCH; // large letters in a balloon are shouted
     if (block.glyphRatio < DISPLAY_LETTERING_RATIO) return NO_MATCH;
     if (SENTENCE_PUNCTUATION.test(block.text)) return NO_MATCH;
     const glyphs = Array.from(block.text.replace(/\s/g, '')).length;

@@ -44,6 +44,11 @@ describe('findBogusContainerIndices', () => {
     expect(findBogusContainerIndices(regions)).toEqual([]);
   });
 
+  it('keeps a line on which spots of a pattern were read as signs (the spots of a leopard)', () => {
+    const regions = [region('貴様ア！！', 334, 90, 33, 87), region('物', 354, 130, 7, 14), region('物制', 354, 142, 7, 20)];
+    expect(findBogusContainerIndices(regions)).toEqual([]);
+  });
+
   it('keeps two adjacent columns that merely touch', () => {
     const regions = [
       region('明明只是个学生', 10, 10, 40, 200),

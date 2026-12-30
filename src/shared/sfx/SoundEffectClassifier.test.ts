@@ -145,7 +145,35 @@ describe('DisplayLetteringArtworkClassifier', () => {
   });
 });
 
+describe('what stands in a balloon', () => {
+  const kind = (block: Parameters<typeof defaultArtworkClassifier.classify>[0]) => defaultArtworkClassifier.classify(block).kind;
+
+  it('is speech, also when a dictionary of sound effects has it', () => {
+    for (const text of ['うん', 'おい', 'じゃ', 'ああん !!', 'にゃ~']) {
+      expect(kind({ text, score: 0.95 }), text).toBe('sound-effect');
+      expect(kind({ text, score: 0.95, inBubble: true }), text).toBeUndefined();
+    }
+    expect(kind({ text: 'やめろ', glyphRatio: 2.6 })).toBe('display-lettering');
+    expect(kind({ text: 'やめろ', glyphRatio: 2.6, inBubble: true })).toBeUndefined();
+  });
+
+  it('may be one letter: an answer by itself, or a word as large as the text around it', () => {
+    expect(kind({ text: 'え', score: 0.85, inBubble: true, isAloneInBubble: true })).toBeUndefined();
+    expect(kind({ text: '私も', score: 0.7, inBubble: true, isAloneInBubble: true })).toBeUndefined();
+    expect(kind({ text: '怖', score: 0.95, inBubble: true, letterRatio: 1 })).toBeUndefined();
+    expect(kind({ text: '少年', score: 0.78, inBubble: true, letterRatio: 1 })).toBeUndefined();
+    expect(kind({ text: 'や', score: 0.95, inBubble: true, letterRatio: 0.5 })).toBe('fragment'); // furigana
+    expect(kind({ text: 'え', score: 0.4, inBubble: true, isAloneInBubble: true })).toBe('fragment');
+    expect(kind({ text: 'え', score: 0.95 })).toBe('fragment');
+  });
+});
+
 describe('LatinNoiseArtworkClassifier', () => {
+  it('keeps a number with its counter', () => {
+    expect(defaultArtworkClassifier.classify({ text: '1人', score: 0.84 }).isArtwork).toBe(false);
+    expect(defaultArtworkClassifier.classify({ text: '1人', score: 0.4 }).isArtwork).toBe(true);
+  });
+
   it('preserves short OCR debris read off artwork or screentone', () => {
     // Measured on scanned pages: bubble texture and SFX strokes decode to these.
     for (const text of ['S1PA', 'A9V', 'ww', 'L', 'AR', 'Nr日', 'IM一']) {

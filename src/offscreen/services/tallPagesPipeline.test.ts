@@ -50,9 +50,12 @@ const read = vi.fn(async (buffer: ArrayBuffer, _tier: string, context: { across?
   return { texts: kept.map((box) => `speech of ${box.h}`), boxes: kept, polygons: kept.map(quad), rawPolygons: kept.map(quad), directions: kept.map(() => 'h'), groupLineIndices: kept.map((_, i) => [i]) };
 });
 let atOnce = 0, most = 0;
+const others: (() => void)[] = [];
 const translate = vi.fn(async (texts: string[]) => {
   most = Math.max(most, ++atOnce);
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  // Waits for the next piece's translation to begin, not for a fixed time: a busy computer needs longer.
+  others.splice(0).forEach((go) => go());
+  await Promise.race([new Promise<void>((resolve) => others.push(resolve)), new Promise((resolve) => setTimeout(resolve, 1200))]);
   atOnce--;
   return texts;
 });
@@ -102,6 +105,14 @@ describe('a very tall picture', () => {
     const texts = translate.mock.calls.flatMap(([list]) => list);
     expect(texts.filter((text) => text === 'speech of 30')).toHaveLength(3);
     expect(texts).toHaveLength(3); // nobody translated a half
+  });
+
+  it('gets a short scream when the translator spells a long one out', async () => {
+    page = tall([[20, 180], [700, 900]], [[80, 110], [800, 830]]);
+    translate.mockImplementation(async (texts: string[]) => texts.map(() => 'Gwaaaaaaaaaaaaaaaaaaaaaaa!!'));
+    await run();
+    const drawn = vi.mocked(renderTextBlocksBatch).mock.calls.flatMap(([, items]: any) => items.map((item: any) => item.translation ?? item.translatedText ?? item.text));
+    expect(drawn).toEqual(['Gwaaaa!!', 'Gwaaaa!!']);
   });
 
   it('is handed back as it is when there is no text', async () => {
