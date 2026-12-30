@@ -8,12 +8,14 @@
 const CHANNEL = 'lat-page';
 const KEEP = 4;
 
-interface Handoff { jobId: number; blob: Blob }
+/** A job's own page goes by the job's number, a picture beside it in a strip by `number:above` or `number:below`. */
+type PageKey = number | string;
+interface Handoff { jobId: PageKey; blob: Blob }
 
 let sender: BroadcastChannel | null = null;
 
 /** Background: sends a page along. Returns false when there is no channel to send it through. */
-export function handPageOver(jobId: number, blob: Blob): boolean {
+export function handPageOver(jobId: PageKey, blob: Blob): boolean {
   if (typeof BroadcastChannel === 'undefined') return false;
   try {
     sender ??= new BroadcastChannel(CHANNEL);
@@ -25,8 +27,8 @@ export function handPageOver(jobId: number, blob: Blob): boolean {
   }
 }
 
-const pages = new Map<number, Blob>();
-const waiting = new Map<number, (blob: Blob) => void>();
+const pages = new Map<PageKey, Blob>();
+const waiting = new Map<PageKey, (blob: Blob) => void>();
 let receiver: BroadcastChannel | null = null;
 
 /** Offscreen document: listens for pages. Called once, before the first job can arrive. */
@@ -42,7 +44,7 @@ export function receivePages(): void {
 }
 
 /** Offscreen document: the page of a job, waiting up to `ms` for one announced as handed over; null: look in the database. */
-export function takePage(jobId: number, ms: number): Promise<Blob | null> {
+export function takePage(jobId: PageKey, ms: number): Promise<Blob | null> {
   const blob = pages.get(jobId);
   pages.delete(jobId);
   if (blob || !receiver || ms <= 0) return Promise.resolve(blob ?? null);

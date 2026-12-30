@@ -38,6 +38,9 @@ export interface TranslateImageMessage {
   url: string;
 }
 
+/** A picture of a strip and the ones that directly go on above and below it. */
+export interface StripPlace { url: string; above?: string; below?: string }
+
 export interface ProcessJobMessage {
   type: 'PROCESS_JOB';
   payload: {
@@ -46,6 +49,8 @@ export interface ProcessJobMessage {
     debugPipelineAudit?: boolean;
     /** The page is on its way through the page channel (pageHandoff.ts); without it, it is in the database. */
     handedOver?: boolean;
+    /** Set for a picture of a strip (pageSeams.ts). */
+    strip?: StripPlace;
   };
 }
 

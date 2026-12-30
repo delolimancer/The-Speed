@@ -21,11 +21,11 @@ import { koharuLayout, KOHARU_LAYOUT_BUBBLES_HOLD_TEXT, type KoharuLayoutResult 
 import { prepareBalloons } from '../koharu/balloonShapes';
 import { nativeEngine } from '../native/nativeEngine';
 import { sharedPixelsOfFile } from '../../utils/pagePixels';
-import { adoptAdjoiningLines, cutColumns, findRowGaps, hasInk, type LineShape } from './lineRegions';
+import { adoptAdjoiningLines, cutColumns, findRowGaps, hasInk, takeInBalloonLines, type LineShape } from './lineRegions';
 import { requestedKoharuProvider } from '../koharu/koharuOrt';
 
 type Quad = [[number, number], [number, number], [number, number], [number, number]];
-interface OneOcrLine { text: string; box: Quad; words: { text: string; box: Quad | null; conf: number }[]; score?: number | null }
+export interface OneOcrLine { text: string; box: Quad; words: { text: string; box: Quad | null; conf: number }[]; score?: number | null }
 
 /** A line belongs to a text region when at least this share of its box lies inside the region box. */
 const TEXT_REGION_COVERAGE = 0.5;
@@ -186,6 +186,51 @@ function cutRegionsAtColumnGaps(lines: OneOcrLine[], regions: OcrBox[]): { regio
     }
   });
   return { regions: out, cuts };
+}
+
+/** Japanese and Chinese characters of one text stand closer together than this share of their size. */
+const CHARACTER_GAP_MAX = 0.5;
+const IDEOGRAPH = /[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]/;
+
+/**
+ * Puts regions together that the layout model drew around single characters of one line.
+ *
+ * Large, widely set lettering sometimes gets a region per character. The line was then split into fragments, which are
+ * left as drawn, beside the translation of the rest. Characters in even distance belong to one text; between two
+ * speeches there is always more room.
+ *
+ * @param lines - Lines with a box per character.
+ * @param regions - Resolved text regions.
+ * @returns The regions, those along one line replaced by one around all of them.
+ */
+export function joinRegionsAlongLines(lines: OneOcrLine[], regions: OcrBox[]): OcrBox[] {
+  const parent = regions.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (const line of lines) {
+    const words = (line.words ?? []).filter((w) => w.box && (w.text ?? '').trim());
+    const boxes = words.map((w) => boundingBox(imageFrameQuad(w.box as Quad)));
+    let last = -1;
+    boxes.forEach((box, i) => {
+      if (i > 0) {
+        const before = boxes[i - 1];
+        const gap = Math.max(box.x - (before.x + before.w), before.x - (box.x + box.w), box.y - (before.y + before.h), before.y - (box.y + box.h));
+        const size = Math.min(Math.max(box.w, box.h), Math.max(before.w, before.h));
+        const isOneText = IDEOGRAPH.test(words[i - 1].text.trim().slice(-1)) && IDEOGRAPH.test(words[i].text.trim()[0]) && gap <= CHARACTER_GAP_MAX * size;
+        if (!isOneText) last = -1;
+      }
+      const region = regionOf(box, regions);
+      if (region < 0) return;
+      if (last >= 0) parent[find(last)] = find(region);
+      last = region;
+    });
+  }
+  const groups = new Map<number, OcrBox[]>();
+  regions.forEach((region, i) => groups.set(find(i), [...(groups.get(find(i)) ?? []), region]));
+  return [...groups.values()].map((group) => {
+    const x = Math.min(...group.map((b) => b.x));
+    const y = Math.min(...group.map((b) => b.y));
+    return { x, y, w: Math.max(...group.map((b) => b.x + b.w)) - x, h: Math.max(...group.map((b) => b.y + b.h)) - y };
+  });
 }
 
 function splitAcrossRegions(line: OneOcrLine, regions: OcrBox[]): OneOcrLine[] {
@@ -517,6 +562,11 @@ export class OneOcrEngine implements IOcrEngine {
       keepRegions.splice(0, textRegions.length, ...cut.regions);
       textRegions.splice(0, textRegions.length, ...cut.regions);
     }
+    if (textRegions.length > 1) {
+      const joined = joinRegionsAlongLines(page, textRegions);
+      keepRegions.splice(0, textRegions.length, ...joined);
+      textRegions.splice(0, textRegions.length, ...joined);
+    }
     let lines = page.flatMap((line) => {
       const pieces = splitAcrossRegions(line, textRegions);
       if (pieces.length > 1) split++;
@@ -526,9 +576,11 @@ export class OneOcrEngine implements IOcrEngine {
     if (KOHARU_LAYOUT_BUBBLES_HOLD_TEXT && textRegions.length > 0) {
       const balloons = layout!.detections.filter((d) => d.label === 'bubble').map((d) => d.box);
       const grown = adoptAdjoiningLines(textRegions, lines.map(lineShape), balloons);
-      adopted = grown.adopted;
-      keepRegions.splice(0, textRegions.length, ...grown.regions);
-      textRegions.splice(0, textRegions.length, ...grown.regions);
+      const spoken = takeInBalloonLines(grown.regions, lines.map(lineShape), balloons);
+      adopted = grown.adopted + spoken.taken;
+      keepRegions.splice(0, textRegions.length, ...spoken.regions);
+      textRegions.splice(0, textRegions.length, ...spoken.regions);
+      keepRegions.push(...spoken.apart.map(grow));
     }
     let stackRegions = KOHARU_LAYOUT_BUBBLES_HOLD_TEXT && keepRegions.length > 0 ? lineStackRegions(lines, keepRegions) : [];
     if (stackRegions.length) {

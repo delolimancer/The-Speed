@@ -14,6 +14,17 @@ const SRCSET_DENSITY_DESCRIPTOR = /^(\d+(?:\.\d+)?)x$/;
 const LAZY_SOURCE_ATTRIBUTE = /(?:^|[-_:])(src|srcset|url|image|original|highres|full)(?:$|[-_:])/i;
 const PLACEHOLDER_SOURCE = /(?:blank|placeholder|spacer|spinner|loading|shimmer|blurhash|1x1)/i;
 const MEDIA_SELECTOR = 'img, svg image, canvas';
+/** Elements that carry their page as a background, written as `background-image:` or in the short form `background:`. */
+const STYLED_SELECTOR = '[style*="background"]';
+/** Blurred stand-ins are written into the style itself and are far smaller than a page. */
+const MAX_INLINE_STAND_IN_CHARS = 5000;
+
+/** Whether an element's own style names a picture that may be a page. */
+function hasStyledPicture(element: Element): boolean {
+  const style = element.getAttribute('style') ?? '';
+  if (!/background[^;]*url\(/i.test(style)) return false;
+  return style.length > MAX_INLINE_STAND_IN_CHARS || !/url\(\s*["']?data:/i.test(style);
+}
 const CSS_IMAGE_URL = /url\(["']?([^"')]+)["']?\)/g;
 
 /** Where lazy loaders keep the address of the full picture while a small stand-in is shown. */
@@ -546,9 +557,9 @@ export function discoverMediaTargets(root: ParentNode = document, customSelector
     if (targets.length > 0) return targets;
   }
 
-  const MEDIA_QUERY_SELECTOR = 'img, picture img, svg image, canvas, [style*="background-image"]';
   for (const queryRoot of collectQueryRoots(root)) {
-    for (const element of Array.from(queryRoot.querySelectorAll(MEDIA_QUERY_SELECTOR))) {
+    for (const element of Array.from(queryRoot.querySelectorAll(`${MEDIA_SELECTOR}, ${STYLED_SELECTOR}`))) {
+      if (!element.matches(MEDIA_SELECTOR) && !hasStyledPicture(element)) continue;
       if (isElementInNoiseContainer(element)) continue;
       const target = element instanceof HTMLImageElement ? createMediaTarget(element) : createNonHtmlImageTarget(element);
       if (!target || seenSurfaces.has(target.surfaceElement)) continue;
@@ -572,7 +583,11 @@ export function discoverMediaTargets(root: ParentNode = document, customSelector
 export function discoverAddedMediaTargets(node: Element, customSelector?: string): MediaTarget[] {
   const seenSurfaces = new Set<HTMLElement>();
   const targets: MediaTarget[] = [];
-  const candidates: Element[] = [node, ...node.querySelectorAll('img, picture img, svg image, canvas')];
+  const candidates: Element[] = [
+    node,
+    ...node.querySelectorAll(MEDIA_SELECTOR),
+    ...Array.from(node.querySelectorAll(STYLED_SELECTOR)).filter(hasStyledPicture),
+  ];
   for (const element of candidates) {
     if (isElementInNoiseContainer(element)) continue;
     const target = element instanceof HTMLImageElement ? createMediaTarget(element) : createNonHtmlImageTarget(element);

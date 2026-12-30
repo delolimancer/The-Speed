@@ -473,6 +473,17 @@ describe('hover media resolution', () => {
 });
 
 describe('incremental mutation scan helpers', () => {
+  it('finds pages written as a background in the short form too', () => {
+    document.body.innerHTML = '<div id="short" style="background: url(https://cdn.test/1.jpg) center / contain no-repeat"></div>'
+      + '<div id="long" style="background-image: url(https://cdn.test/2.jpg)"></div><div id="plain" style="background: red"></div>'
+      + '<div id="blurred" style="background: url(data:image/jpeg;base64,/9j/4AAQSkZJRg==) center / cover"></div>';
+    for (const element of document.querySelectorAll('div')) setRect(element, LARGE_RECT);
+    const found = (targets: { kind: string; srcUrl: string }[]) => targets.map(({ kind, srcUrl }) => `${kind} ${srcUrl}`);
+    const pages = ['background https://cdn.test/1.jpg', 'background https://cdn.test/2.jpg'];
+    expect(found(discoverMediaTargets())).toEqual(pages);
+    expect(found(discoverAddedMediaTargets(document.body))).toEqual(pages);
+  });
+
   it('discovers a bare img added without a wrapper element (self inclusion)', () => {
     const img = document.createElement('img');
     img.src = '/bare-page.jpg';

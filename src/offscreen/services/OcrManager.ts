@@ -4,6 +4,8 @@ import { OneOcrEngine } from '../engines/ocr/OneOcrEngine';
 import { resolveOcrTier } from '../engines/ocr/ocrRegistry';
 import type { Point2D } from '../../shared/utils/geometry';
 import { Quadrilateral, Graph, calculateBoundingBox, computeMinAreaRect, polygonArea, quadrilateralCanMergeRegion, splitTextRegion, calculateBoxTiltDegrees } from '../../shared/utils/geometry';
+import { onlyAcross, withoutCutLines, withoutHandledLines } from '../utils/cutLines';
+import { sharedPixelsOfFile } from '../utils/pagePixels';
 import { clusterLinesIntoUtterances } from '../utils/utteranceSplitter';
 import { findBogusContainerIndices } from '../../shared/utils/regionOwnership';
 import { defaultArtworkClassifier } from '../../shared/sfx/SoundEffectClassifier';
@@ -1393,7 +1395,8 @@ export class OcrManager {
    * @param tier - OCR model tier.
    * @param context - Optional pipeline context. `sourceLang` activates language-aware
    * filters (XianScan lang.rs); `pageWidth`/`pageHeight` activate the geometry
-   * pre-filter battery. All undefined = legacy behavior (no language/geometry filters).
+   * pre-filter battery. All undefined = legacy behavior (no language/geometry filters). `handled`: speeches translated
+   * elsewhere, `across`: keep only speeches across this row (both for cuts between two pictures, pageSeams.ts).
    * @param onInitialization - Optional callback notified around genuine cold initialization.
    * @param options - Optional line-ownership policy; omitted keeps the single-bucket legacy merge.
    * @returns A promise that resolves to the standardized OCR result.
@@ -1401,14 +1404,15 @@ export class OcrManager {
   async processImage(
     imageBuffer: ArrayBuffer,
     tier: OcrTier = 'v6-small',
-    context?: { sourceLang?: string; pageWidth?: number; pageHeight?: number; sfxPolicy?: SfxPolicyId },
+    context?: { sourceLang?: string; pageWidth?: number; pageHeight?: number; sfxPolicy?: SfxPolicyId; handled?: { x: number; y: number; w: number; h: number }[]; across?: number },
     onInitialization?: InitializationLifecycleCallback,
     options?: { partitionLines?: (lines: PreparedPageLine[]) => Promise<number[]> },
   ): Promise<OcrResult> {
     const { engine, release } = await this.acquireEngine(tier, onInitialization);
     try {
-      const rawResult = await engine.recognize(imageBuffer);
-      return await this.mergeTextBlocks(rawResult, context, options);
+      const whole = withoutHandledLines(await engine.recognize(imageBuffer), context?.handled);
+      const rawResult = withoutCutLines(whole, sharedPixelsOfFile(imageBuffer));
+      return onlyAcross(await this.mergeTextBlocks(rawResult, context, options), context?.across);
     } finally {
       release();
     }

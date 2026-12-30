@@ -34,6 +34,9 @@ export interface TranslationJob {
   durationMs?: number;
   /** Koharu surgery: when the image was last seen on screen; queued jobs run newest-visible first. */
   priority?: number;
+  /** The pictures of a strip that directly go on above and below this one, when they are translated too. */
+  above?: string;
+  below?: string;
   /** SHA-256 of the settings and the picture's bytes (background/resultCache.ts); finds a page translated before. */
   contentKey?: string;
 }

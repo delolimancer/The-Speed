@@ -10,6 +10,8 @@
 
 /** DNR priority for the temporary referer rule (same as the previous inline rule). */
 const REFERER_RULE_PRIORITY = 2;
+/** A rule for one picture outranks those that set the Referer for its whole host at the same moment. */
+const NO_REFERER_RULE_PRIORITY = 3;
 
 /** Request types that may carry the anti-hotlinking image fetch. */
 const REFERER_RULE_RESOURCE_TYPES: chrome.declarativeNetRequest.ResourceType[] = [
@@ -23,6 +25,27 @@ export interface RefererRuleInput {
   ruleId: number;
   requestUrl: string;
   pageUrl: string;
+}
+
+/**
+ * Builds a session rule that asks for one picture without any Referer, whatever other rules do for its host meanwhile.
+ *
+ * @param ruleId - Session rule ID.
+ * @param requestUrl - Picture to ask for.
+ * @returns A DNR rule for this address only.
+ */
+export function buildNoRefererRule(ruleId: number, requestUrl: string): chrome.declarativeNetRequest.Rule {
+  const url = new URL(requestUrl);
+  url.hash = '';
+  return {
+    id: ruleId,
+    priority: NO_REFERER_RULE_PRIORITY,
+    action: {
+      type: 'modifyHeaders' as chrome.declarativeNetRequest.RuleActionType,
+      requestHeaders: [{ header: 'Referer', operation: 'remove' as chrome.declarativeNetRequest.HeaderOperation }],
+    },
+    condition: { urlFilter: `|${url.href}|`, requestDomains: [url.hostname], resourceTypes: REFERER_RULE_RESOURCE_TYPES },
+  };
 }
 
 /**

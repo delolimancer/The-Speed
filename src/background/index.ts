@@ -26,8 +26,10 @@ import {
   toTranslationAck,
   type QueueAdmission,
 } from './queueAdmission';
-import { buildRefererRule } from './dnrRefererRule';
+import { buildNoRefererRule, buildRefererRule } from './dnrRefererRule';
+import { askUntilGiven, frameOf, rememberFrame } from './pictureRequest';
 import { findFinishedPage, pageKey, settingsSignature } from './resultCache';
+import { PictureStore } from './pictures';
 import { isGalleryPicture, otherServers, pictureKey } from '../shared/gallery';
 import { ENGINE_DOWN_ERROR, isEngineGone } from '../shared/translationErrors';
 import { RESULT_CACHE } from '../shared/variant';
@@ -509,7 +511,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         console.log('[Background] Received TRANSLATE_IMAGE from content script. URL:', srcUrl);
-        queueTranslation(srcUrl, _sender.tab?.id, false, Number(message.priority) || undefined, message.onScreen === true)
+        rememberFrame(srcUrl, _sender);
+        queueTranslation(srcUrl, _sender.tab?.id, false, Number(message.priority) || undefined, message.onScreen === true, message.strip)
           .then((admission) => sendResponse(toTranslationAck(admission)))
           .catch((err) => sendResponse({ status: 'error', error: err instanceof Error ? err.message : String(err) }));
       }).catch((err) => {
@@ -538,9 +541,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         console.log(`[Background] Received BATCH_QUEUE_TRANSLATIONS for ${urls.length} images.`);
+        const strips = await neighboursInTab(urls, targetTabId);
         const outcome = await runBatchQueue(
           urls,
-          (url) => queueTranslation(url, targetTabId, true)
+          (url) => queueTranslation(url, targetTabId, true, undefined, false, strips[url])
         );
         sendResponse({
           status: 'success',
@@ -557,6 +561,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ status: 'error', error: 'No URLs provided' });
       return false;
     }
+  }
+
+  // The pipeline looks at a picture of a strip together with the ones that go on above and below it.
+  if (message.type === 'GET_NEIGHBOUR_PAGE' && message.target === 'background' && message.source === 'offscreen') {
+    const { jobId, side } = message.payload ?? {};
+    (async () => {
+      const job = await db.translationJobs.get(Number(jobId));
+      const url = side === 'above' ? job?.above : side === 'below' ? job?.below : undefined;
+      if (!url) throw new Error('this page has no neighbour there');
+      if (!handPageOver(`${jobId}:${side}`, await pictures.beside(url, job!.tabId))) throw new Error('no channel to hand it over');
+    })().then(() => sendResponse({ status: 'success' }), (error) => {
+      console.warn(`[Background] Could not get the picture ${side} of job ${jobId}:`, error);
+      sendResponse({ status: 'error', error: error instanceof Error ? error.message : String(error) });
+    });
+    return true;
   }
 
   if (message.type === 'GET_QUEUE_STATUS') {
@@ -967,9 +986,10 @@ export async function sendMessageToOffscreen(
  * @param {boolean} [isBatch=false] - Whether this is a batch queue from the chapter scanner.
  * @param {number} [priority] - Higher runs first among queued jobs.
  * @param {boolean} [onScreen=false] - Whether the reader is looking at it.
+ * @param {object} [strip] - The pictures that directly go on above and below it.
  * @returns {Promise<QueueAdmission>} Whether the request was queued, already in flight, or rejected.
  */
-export async function queueTranslation(srcUrl: string, tabId?: number, isBatch = false, priority?: number, onScreen = false): Promise<QueueAdmission> {
+export async function queueTranslation(srcUrl: string, tabId?: number, isBatch = false, priority?: number, onScreen = false, strip?: { above?: unknown; below?: unknown }): Promise<QueueAdmission> {
   // Guard against duplicate queueing if a job for this URL is currently in flight.
   // Only actively-running jobs may be treated as stale, and only after the same
   // no-progress window reclaimStaleJobs uses: a 'queued' job can legitimately wait
@@ -1026,10 +1046,15 @@ export async function queueTranslation(srcUrl: string, tabId?: number, isBatch =
     srcUrl: srcUrl,
     tabId: tabId,
     ...(priority ? { priority } : {}),
+    ...(isPictureAddress(strip?.above) ? { above: strip.above } : {}),
+    ...(isPictureAddress(strip?.below) ? { below: strip.below } : {}),
   });
   // A page translated before is shown at once, without waiting for the pages in front of it.
   if ((RESULT_CACHE || isGalleryPicture(srcUrl)) && jobId !== undefined) prepareJobImage(jobId, srcUrl, tabId).catch(() => {});
   
+  // The pictures of a strip are looked at together with their neighbours: a slow site is asked for them in time.
+  if (!isBatch) for (const url of [strip?.above, strip?.below]) if (isPictureAddress(url)) pictures.beside(url, tabId).catch(() => {});
+
   // Kick off the queue processor
   processQueue();
   return admission;
@@ -1400,21 +1425,29 @@ async function fetchPageBlobImage(url: string, tabId?: number): Promise<Response
  * to bypass CDN anti-hotlinking protections (e.g. MangaDex, Kakao, Webtoon, Pixiv).
  */
 async function fetchImageWithReferer(url: string, pageUrl?: string): Promise<Response> {
-  if (!url || url.startsWith('data:') || url.startsWith('blob:')) {
+  if (!chrome.declarativeNetRequest?.updateSessionRules || !pageUrl || !/^https?:/.test(url)) {
     return fetch(url);
   }
 
-  if (!chrome.declarativeNetRequest?.updateSessionRules || !pageUrl) {
-    return fetch(url);
-  }
-
-  const ruleId = ++corsRuleCounter;
-  const rule = buildRefererRule({ ruleId, requestUrl: url, pageUrl });
-  if (!rule) {
+  const ask = (referer: string, credentials?: RequestCredentials) => () => {
+    const rule = buildRefererRule({ ruleId: ++corsRuleCounter, requestUrl: url, pageUrl: referer });
     // Without a parseable host there is no safe domain scope; fetch normally instead of
     // installing a catch-all rule that would rewrite unrelated requests.
-    return fetch(url);
-  }
+    return rule ? fetchUnderRule(url, rule, credentials) : fetch(url);
+  };
+  const frame = frameOf(url);
+  return askUntilGiven(url, [
+    { name: 'page', ask: ask(pageUrl) },
+    ...(frame ? [{ name: 'frame', ask: ask(frame, 'include') }] : []),
+    { name: 'cookies', ask: ask(pageUrl, 'include') },
+    { name: 'no referer', ask: () => fetchUnderRule(url, buildNoRefererRule(++corsRuleCounter, url), 'include') },
+  ]);
+}
+
+/** Fetches a picture while a temporary rule sets what its request says about the page. */
+async function fetchUnderRule(url: string, rule: chrome.declarativeNetRequest.Rule, credentials?: RequestCredentials): Promise<Response> {
+  const ruleId = rule.id;
+  const request = (): Promise<Response> => (credentials ? fetch(url, { credentials }) : fetch(url));
 
   try {
     // Clear any stale session rule left under this ID by an earlier service-worker
@@ -1426,12 +1459,12 @@ async function fetchImageWithReferer(url: string, pageUrl?: string): Promise<Res
       removeRuleIds: [ruleId],
       addRules: [rule],
     });
-    return await fetch(url);
+    return await request();
   } catch (error) {
     // A rejected rule must not take the image down with it: the fetch proceeds without
     // the Referer override and the failure stays in the log.
     console.warn('[Background] Failed to register the Referer rule; fetching without it:', error);
-    return fetch(url);
+    return request();
   } finally {
     chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [ruleId],
@@ -1454,6 +1487,37 @@ async function fetchFromAnyServer(url: string, pageUrl?: string): Promise<Respon
   }
   throw new Error(`No host delivered ${url}`);
 }
+
+const isPictureAddress = (url: unknown): url is string => typeof url === 'string' && /^(https?|blob):/.test(url);
+
+/** Asks the tab which of these pictures directly follow each other. Pages without strips do not answer. */
+async function neighboursInTab(urls: string[], tabId?: number): Promise<Record<string, { above?: string; below?: string }>> {
+  if (tabId === undefined) return {};
+  const answer = Promise.resolve(chrome.tabs.sendMessage(tabId, { type: 'PAGE_NEIGHBOURS', target: 'content', source: 'background', request: true, payload: { urls } }))
+    .then((reply) => reply?.neighbours ?? {}, () => ({}));
+  return Promise.race([answer, new Promise<Record<string, never>>((resolve) => setTimeout(() => resolve({}), 1000))]);
+}
+
+/** Downloads a picture of a tab. */
+async function downloadPicture(url: string, tabId?: number): Promise<Blob> {
+  let pageUrl: string | undefined;
+  if (tabId) {
+    try {
+      pageUrl = (await chrome.tabs.get(tabId)).url;
+    } catch {
+      pageUrl = undefined;
+    }
+  }
+  const response = isPageBlobUrl(url)
+    ? await fetchPageBlobImage(url, tabId)
+    : await fetchFromAnyServer(url, pageUrl);
+  if (!response.ok) {
+    throw new Error(`HTTP error! status: ${response.status}`);
+  }
+  return response.blob();
+}
+
+const pictures = new PictureStore(downloadPicture);
 
 /** Pictures of jobs, downloaded once however often they are asked for ('shown': a finished page was delivered instead). */
 const jobImages = new Map<number, Promise<'ready' | 'shown'>>();
@@ -1508,22 +1572,7 @@ async function loadJobImage(jobId: number, srcUrl: string, tabId?: number): Prom
     // The address of a gallery page always stands for the same picture: a finished one need not be downloaded again.
     if (isGalleryPicture(srcUrl) && await isShownFromHistory(new Blob([pictureKey(srcUrl)]))) return 'shown';
     console.log(`[Background] Fetching image for job ${jobId} from URL: ${srcUrl}`);
-    let pageUrl: string | undefined;
-    if (tabId) {
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        pageUrl = tab.url;
-      } catch {
-        pageUrl = undefined;
-      }
-    }
-    const response = isPageBlobUrl(srcUrl)
-      ? await fetchPageBlobImage(srcUrl, tabId)
-      : await fetchFromAnyServer(srcUrl, pageUrl);
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-    const blob = await response.blob();
+    const blob = await pictures.own(srcUrl, tabId);
     if (RESULT_CACHE && !isGalleryPicture(srcUrl) && await isShownFromHistory(blob)) return 'shown';
     
     console.log(`[Background] Saving blob for job ${jobId} to IndexedDB...`);
@@ -1563,6 +1612,10 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     const auditSettingPromise = chrome.storage.local
       .get(STORAGE_KEYS.DEBUG_PIPELINE_AUDIT)
       .catch(() => ({}) as Record<string, unknown>);
+    const place = db.translationJobs.get(jobId).then((job) => {
+      for (const url of [job?.above, job?.below]) if (url) pictures.beside(url, tabId).catch(() => {}); // asked for soon
+      return { above: job?.above, below: job?.below };
+    });
     if (await prepareJobImage(jobId, srcUrl, tabId) === 'shown') {
       forgetJobActivity(jobId);
       processQueue();
@@ -1575,6 +1628,8 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     marked = Promise.resolve(db.translationJobs.update(jobId, { status: 'processing', timestamp: Date.now() }))
       .catch((error) => console.warn(`[Background] Could not mark job ${jobId} as processing:`, error));
 
+    const { above, below } = await place;
+
     // Route the Job ID to the Offscreen Document to begin processing with a timeout guard
     const auditSetting = await auditSettingPromise;
     const page = fetchedPages.get(jobId);
@@ -1585,6 +1640,7 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
         jobId: jobId,
         debugPipelineAudit: auditSetting[STORAGE_KEYS.DEBUG_PIPELINE_AUDIT] === true,
         ...(page && handPageOver(jobId, page) ? { handedOver: true } : {}),
+        ...(above || below ? { strip: { url: srcUrl, above, below } } : {}),
       }
     };
     

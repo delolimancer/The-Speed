@@ -132,6 +132,50 @@ export function adoptAdjoiningLines(regions: OcrBox[], lines: LineShape[], ballo
   return { regions: out, adopted };
 }
 
+/**
+ * Takes in the lines a balloon's text region left out.
+ *
+ * The layout model sometimes draws the region around part of a speech only (one column of two, or the last letters).
+ * What else was read inside that balloon is speech as well and would stay untranslated beside the translation.
+ *
+ * @param regions - Text regions of the page.
+ * @param lines - Every line of the page.
+ * @param balloons - Balloon boxes.
+ * @returns The regions, grown over the lines next to them; the lines too far from any (another speech); how many of both.
+ */
+export function takeInBalloonLines(regions: OcrBox[], lines: LineShape[], balloons: OcrBox[]): { regions: OcrBox[]; apart: OcrBox[]; taken: number } {
+  const out = regions.map((region) => ({ ...region }));
+  const apart: OcrBox[] = [];
+  let taken = 0;
+  for (const balloon of balloons) {
+    const own = out.filter((region) => coverage(region, balloon) >= REGION_COVERAGE);
+    if (own.length === 0) continue; // the lines of such a balloon are kept anyway
+    let left = lines.map(({ box }) => box).filter((box) => coverage(box, balloon) >= 0.8);
+    for (let again = true; again;) {
+      again = false;
+      left = left.filter((box) => !out.some((region) => coverage(box, region) >= REGION_COVERAGE));
+      for (const box of left) {
+        const gap = (region: OcrBox): number => Math.max(
+          region.x - (box.x + box.w), box.x - (region.x + region.w), region.y - (box.y + box.h), box.y - (region.y + region.h));
+        const nearest = own.reduce((a, b) => (gap(b) < gap(a) ? b : a));
+        if (gap(nearest) > Math.min(box.w, box.h)) continue;
+        const right = Math.max(nearest.x + nearest.w, box.x + box.w);
+        const bottom = Math.max(nearest.y + nearest.h, box.y + box.h);
+        nearest.x = Math.min(nearest.x, box.x);
+        nearest.y = Math.min(nearest.y, box.y);
+        nearest.w = right - nearest.x;
+        nearest.h = bottom - nearest.y;
+        taken++;
+        again = true; // the grown region may reach the next line
+        break;
+      }
+    }
+    apart.push(...left);
+    taken += left.length;
+  }
+  return { regions: out, apart, taken };
+}
+
 /** Two lines of one block with room for another line between them. */
 export interface RowGap { /** Both lines, the part of the page to read again. */ around: OcrBox; /** The room between them. */ gap: OcrBox }
 

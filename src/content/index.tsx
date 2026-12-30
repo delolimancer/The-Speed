@@ -43,6 +43,7 @@ import { AHEAD_PAGES, NATIVE_ENGINE } from '../shared/variant';
 import { GALLERY_AHEAD_PAGES, galleryAddress, isGalleryPicture, isGalleryPreview, pictureKey, PictureSet, samePicture } from '../shared/gallery';
 import { currentGallery } from './galleryPages';
 import { hasCanvasPages, hasNewPage, isPageCanvas } from './canvasPages';
+import { askWithNeighbours, inStrip, type Neighbours } from './stripNeighbours';
 import {
   createAutoTranslateRetryScheduler,
   isTargetAlreadyTranslated,
@@ -72,6 +73,15 @@ const NATIVE_WAKE_INTERVAL_MS = 1200;
  */
 const AUTO_TRANSLATE_LOOKAHEAD = '50% 200% 200% 200%';
 const CANVAS_CHECK_INTERVAL_MS = 400;
+
+/** Shown smaller than this both ways, a picture is one of a list of covers or episodes: nobody reads it at that size. */
+const THUMBNAIL_SIDE_PX = 300;
+
+/** @returns Whether automatic mode should leave a picture alone because it is shown too small to be read. */
+function isThumbnail(surface: Element): boolean {
+  const { width, height } = surface.getBoundingClientRect();
+  return width > 0 && width < THUMBNAIL_SIDE_PX && height < THUMBNAIL_SIDE_PX;
+}
 
 /** @returns How many pixels a page is away from the screen: 0 while any of it is visible. */
 function distanceToScreen(surface: Element | undefined): number {
@@ -320,6 +330,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (error) => sendResponse({ status: 'error', error: error instanceof Error ? error.message : String(error) }),
   );
   return true;
+});
+
+// A whole chapter is asked for by address only: this frame knows which of its pictures belong to one strip.
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type !== 'PAGE_NEIGHBOURS' || message?.target !== 'content' || message?.source !== 'background') return;
+  const urls = new Set<string>((message.payload?.urls ?? []).map(String));
+  const neighbours: Record<string, Neighbours> = {};
+  for (const url of urls) {
+    const img = resolveTargetMedia(url)?.imgElement;
+    if (img) neighbours[url] = askWithNeighbours(img, url, true, (other) => !urls.has(other) || Boolean(findFinishedTranslation(other)));
+  }
+  if (Object.keys(neighbours).length > 0) sendResponse({ neighbours });
 });
 
 // Top-frame v1: popup explicitly targets frameId 0, so embedded readers cannot create multiple archives.
@@ -1271,7 +1293,8 @@ function GlobalOverlay() {
         console.warn('[Content Script] Extension context invalidated. Please refresh the page.');
         return;
       }
-      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl }, (response) => {
+      const strip = askWithNeighbours(target?.imgElement, srcUrl, autoTranslate, (url) => Boolean(findFinishedTranslation(url)));
+      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...inStrip(strip) }, (response) => {
         if (chrome.runtime.lastError || response?.status === 'error') {
           translatedRegistry.forget(srcUrl);
           clearTranslatingUrl(srcUrl);
@@ -1788,7 +1811,8 @@ function GlobalOverlay() {
       setTranslatingUrls((current) => new Set(current).add(srcUrl));
       const onScreen = distanceToScreen(target.surfaceElement) === 0;
       const rank = priority ?? (onScreen ? Date.now() : undefined);
-      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...(rank ? { priority: rank } : {}), ...(onScreen ? { onScreen } : {}) }, (response) => {
+      const strip = askWithNeighbours(target.imgElement, srcUrl, true, (url) => Boolean(findFinishedTranslation(url)));
+      chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...inStrip(strip), ...(rank ? { priority: rank } : {}), ...(onScreen ? { onScreen } : {}) }, (response) => {
         const failure = chrome.runtime.lastError?.message
           || (response?.status === 'error' ? response.error : undefined);
         if (!failure) {
@@ -1823,6 +1847,7 @@ function GlobalOverlay() {
     const queueVisibleImage = (target: MediaTarget, priority?: number) => {
       const { srcUrl } = target;
       if (target.kind === 'canvas' ? !isPageCanvas(target.sourceElement) : hasCanvasPages()) return;
+      if (isThumbnail(target.surfaceElement)) return;
       // The chapter reader shows finished pages in images of its own: those are results, not pages to translate.
       if (activeObjectUrls.has(srcUrl)) return;
       // Previews and covers are too small to read; the pages they stand for are translated when they are read.
@@ -1946,10 +1971,11 @@ function GlobalOverlay() {
     chrome.runtime.onMessage.addListener(onRoomInQueue);
 
     const intersectionObserver = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        const target = targetsBySurface.get(entry.target as HTMLElement);
-        if (entry.isIntersecting && target) queueVisibleImage(target);
-      }
+      // The nearest first: the queue takes only a few, and a page has to be ready before the ones behind it.
+      const near = entries.filter((entry) => entry.isIntersecting)
+        .map(({ target }) => ({ target: targetsBySurface.get(target as HTMLElement), distance: distanceToScreen(target) }))
+        .sort((a, b) => a.distance - b.distance);
+      for (const { target } of near) if (target) queueVisibleImage(target);
       // Readers that turn pages sideways cut them off at their own frame: scrollMargin looks past it.
     }, { rootMargin: AUTO_TRANSLATE_LOOKAHEAD, scrollMargin: AUTO_TRANSLATE_LOOKAHEAD } as IntersectionObserverInit);
 

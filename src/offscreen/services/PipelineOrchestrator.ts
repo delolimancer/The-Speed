@@ -16,6 +16,11 @@ import { applyCanvasTextState, snapshotCanvasTextState, type CanvasTextStateSnap
 import { encodeCanvasFast, isOpaqueImage } from '../utils/pngEncoder';
 import { sharedPixelsOfCanvas, sharePagePixels } from '../utils/pagePixels';
 import { takePage } from '../../shared/pageHandoff';
+import type { StripPlace } from '../../shared/types';
+import { settingsSignature } from '../../background/resultCache';
+import { encodeBmp24 } from '../engines/ocr/OneOcrEngine';
+import type { OcrBox } from '../engines/ocr/BaseOcrEngine';
+import { changedPixels, edgeRow, goesOn, isPlain, NO_SEAM, reaches, reachesOut, SeamStore, type Seam, type Side } from './pageSeams';
 import { useFastTextMetrics } from '../utils/fastTextMetrics';
 import { applyPatches, nativeEngine } from '../engines/native/nativeEngine';
 import { nextTranslationRequest, preconnectTranslation } from '../engines/translation/preconnect';
@@ -69,6 +74,28 @@ export interface PipelineServices {
 /** A page announced as handed over is there within a few ms; after this the database is asked. */
 const HANDOVER_WAIT_MS = 200;
 
+/** The picture beside a page is needed only when something lies across the cut; after this both stay as drawn there. */
+const NEIGHBOUR_WAIT_MS = 4000;
+
+/** A run over the joined ends of two pictures (pageSeams.ts) instead of a page: nothing is stored or delivered. */
+interface JoinedRun {
+  picture: Blob;
+  /** Row where the second picture begins. */
+  cut: number;
+  /** Told the speeches across the cut and whether the native engine does the rest; the run ends here when the answer is false. */
+  found: (boxes: OcrBox[], isNative: boolean) => boolean;
+  drawn: (before: OffscreenCanvas, after: OffscreenCanvas) => void;
+}
+
+/** Asks the background for the picture above or below a page. */
+async function pictureBeside(jobId: number, side: Side): Promise<Blob | null> {
+  const picture = takePage(`${jobId}:${side}`, NEIGHBOUR_WAIT_MS);
+  const refused = Promise.resolve(chrome.runtime.sendMessage({
+    type: 'GET_NEIGHBOUR_PAGE', target: 'background', source: 'offscreen', request: true, payload: { jobId, side },
+  })).then((reply) => (reply?.status === 'success' ? picture : null), () => null);
+  return Promise.race([picture, refused]);
+}
+
 /** The image record of a job whose page is still being stored. */
 async function imageIdOfJob(jobId: number): Promise<number> {
   for (let tries = 0; tries < 100; tries++) {
@@ -82,6 +109,7 @@ async function imageIdOfJob(jobId: number): Promise<number> {
 export class PipelineOrchestrator {
   private services: PipelineServices;
   private saving: Promise<void> = Promise.resolve();
+  private readonly seams = new SeamStore();
 
   /** Resolves when the pages delivered so far are in the history: a page is shown first and stored afterwards. */
   stored(): Promise<void> {
@@ -190,6 +218,90 @@ export class PipelineOrchestrator {
   }
 
   /**
+   * Translates the speeches across the cut between this page and the picture beside it, once for both.
+   *
+   * @param side - Where the other picture is.
+   * @param page - This page.
+   * @param run - Runs the pipeline over the joined picture.
+   */
+  private async workOutSeam(jobId: number, side: Side, page: { canvas: OffscreenCanvas; pixels: ImageData }, run: (join: JoinedRun) => Promise<unknown>): Promise<Seam> {
+    const ownEdge = edgeRow(page.pixels, side);
+    if (isPlain(ownEdge)) return NO_SEAM;
+    const blob = await pictureBeside(jobId, side);
+    if (!blob) throw new Error(`the picture ${side} did not arrive`);
+    const beside = await createImageBitmap(blob);
+    try {
+      const { width } = page.canvas;
+      if (beside.width !== width) return NO_SEAM;
+      const [upper, lower] = side === 'above' ? [beside, page.canvas] : [page.canvas, beside];
+      const strip = new OffscreenCanvas(width, 1).getContext('2d', { willReadFrequently: true })!;
+      strip.drawImage(beside, 0, side === 'above' ? 1 - beside.height : 0);
+      const otherEdge = edgeRow(strip.getImageData(0, 0, width, 1), 'above');
+      if (isPlain(otherEdge) || !(side === 'above' ? goesOn(otherEdge, ownEdge) : goesOn(ownEdge, otherEdge))) return NO_SEAM;
+      for (const { up, down } of reaches(width, upper.height, lower.height)) {
+        const height = up + down;
+        const joined = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true })!;
+        joined.drawImage(upper, 0, upper.height - up, width, up, 0, 0, width, up);
+        joined.drawImage(lower, 0, 0, width, down, 0, up, width, down);
+        const picture = new Blob([encodeBmp24(joined.getImageData(0, 0, width, height))], { type: 'image/bmp' });
+        let isLonger = false;
+        let isBeside = false;
+        let result: { canvas: OffscreenCanvas; cut: number } | null = null;
+        let tell!: (boxes: OcrBox[]) => void;
+        const found = new Promise<OcrBox[]>((resolve) => { tell = resolve; });
+        const work = run({
+          picture,
+          cut: up,
+          found: (boxes, isNative) => {
+            isBeside = isNative;
+            isLonger = boxes.some((box) => reachesOut(box, width, height, { up: up < upper.height, down: down < lower.height }));
+            tell(isLonger ? [] : boxes.map((box) => ({ ...box, y: box.y - up })));
+            return boxes.length > 0 && !isLonger;
+          },
+          drawn: (before, after) => {
+            const pixels = (canvas: OffscreenCanvas) => canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, width, height);
+            const changed = changedPixels(pixels(before), pixels(after));
+            if (!changed) return;
+            const canvas = new OffscreenCanvas(width, changed.height);
+            canvas.getContext('2d')!.putImageData(new ImageData(changed.data, width, changed.height), 0, 0);
+            result = { canvas, cut: up - changed.top };
+          },
+        }).then(() => result, (error) => {
+          console.warn('[PageSeams] A speech across a cut stays as it is drawn:', error);
+          return null;
+        });
+        const boxes = await Promise.race([found, work.then(() => [])]);
+        if (isLonger) continue;
+        console.log(`[PageSeams] ${boxes.length} speech(es) across the cut ${side} (looked at ${up} + ${down} rows).`);
+        // The in-browser models take one page at a time; the native engine keeps its own order.
+        if (!isBeside) await work;
+        return { boxes: Promise.resolve(boxes), picture: work };
+      }
+      return NO_SEAM; // longer than two pictures
+    } finally {
+      beside.close();
+    }
+  }
+
+  /** Draws the finished speeches across the cuts over a page. @returns Whether there were any. */
+  private async drawSeams(ctx: OffscreenCanvasRenderingContext2D, seams: { seam: Seam; at: number }[]): Promise<boolean> {
+    let drew = false;
+    for (const { seam, at } of seams) {
+      const picture = await seam.picture;
+      if (!picture) continue;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.shadowColor = 'transparent';
+      ctx.drawImage(picture.canvas, 0, at - picture.cut);
+      ctx.restore();
+      drew = true;
+    }
+    return drew;
+  }
+
+  /**
    * Reads the project from IndexedDB, extracts text using OCR, runs the TranslationManager Waterfall, 
    * cleans the image using InpaintManager, and saves the output back to the database.
    * 
@@ -205,6 +317,8 @@ export class PipelineOrchestrator {
       modelName?: string
     ) => void,
     handedOver = false,
+    strip?: StripPlace,
+    join?: JoinedRun,
   ): Promise<string> {
     const activeInits = new Map<string, { stage?: ModelInitializationStage; modelName?: string }>();
     const makeLifecycle = (defaultStage: ModelInitializationStage, defaultModel?: string): InitializationLifecycleCallback => {
@@ -229,9 +343,9 @@ export class PipelineOrchestrator {
     let sourceBitmap: ImageBitmap | null = null;
 
     try {
-      console.log(`[PipelineOrchestrator] Starting pipeline for Job ID: ${jobId}`);
-      const page = takePage(jobId, handedOver ? HANDOVER_WAIT_MS : 0);
-      void Promise.resolve(db.translationJobs.update(jobId, { status: 'processing' })).catch((error) => {
+      console.log(`[PipelineOrchestrator] Starting pipeline for Job ID: ${jobId}${join ? ' (a cut between two pictures)' : ''}`);
+      const page = join ? Promise.resolve(join.picture) : takePage(jobId, handedOver ? HANDOVER_WAIT_MS : 0);
+      if (!join) void Promise.resolve(db.translationJobs.update(jobId, { status: 'processing' })).catch((error) => {
         console.warn(`[PipelineOrchestrator] Could not mark job ${jobId} as processing:`, error);
       });
 
@@ -314,6 +428,8 @@ export class PipelineOrchestrator {
         }
       }
 
+      const pagePixels = rawCanvas && rawCtx ? sharePagePixels(imageBuffer, rawCanvas, rawCtx) : undefined;
+
       // 2.6 Balloon ownership is resolved inside the OCR stage, per raw line, before any merging.
       // The disabled tier supplies no partitioner, so it keeps the legacy single-bucket merge.
       const bubbleMode = popupState?.bubbleMode ?? DEFAULT_BUBBLE_MODE;
@@ -336,7 +452,7 @@ export class PipelineOrchestrator {
             canvas: rawCanvas,
             // Supplied lazily: pages with at most one raw line never run the
             // bubble tier, and an eager copy retains a full-page ImageData for nothing.
-            image: sharePagePixels(imageBuffer, rawCanvas, rawCtx),
+            image: pagePixels!,
             pageWidth: rawWidth,
             pageHeight: rawHeight,
             bubbleMode,
@@ -358,6 +474,24 @@ export class PipelineOrchestrator {
       console.log(`[PipelineOrchestrator] Bubble check: mode=${bubbleMode}, supports=${supportsBubbleLayout}, ownership=${Boolean(ownership)}`);
 
       mark('decoded');
+      // 2.7 Speeches across a cut between this picture of a strip and the next one belong to both. Colouring changes
+      // every pixel, so there would be no telling what was drawn.
+      const seams: { seam: Seam; at: number }[] = [];
+      if (strip && !join && pagePixels && rawCanvas && colorTier === 'none') {
+        const signature = settingsSignature(popupState, '');
+        const own = { canvas: rawCanvas, pixels: pagePixels() };
+        for (const side of ['above', 'below'] as const) {
+          const other = strip[side];
+          if (!other) continue;
+          const key = [signature, ...(side === 'above' ? [other, strip.url] : [strip.url, other])].join('\n');
+          seams.push({
+            seam: await this.seams.get(key, () => this.workOutSeam(jobId, side, own, (joined) => this.runPipeline(jobId, onInitialization, false, undefined, joined))),
+            at: side === 'above' ? 0 : rawHeight,
+          });
+        }
+        mark('cuts');
+      }
+      const handled = (await Promise.all(seams.map(async ({ seam, at }) => (await seam.boxes).map((box) => ({ ...box, y: box.y + at }))))).flat();
       // 3. OCR Detection. OcrManager owns lazy model initialization and cache lifecycle.
       const ocrStart = import.meta.env.DEV ? performance.now() : 0;
       console.log(`[PipelineOrchestrator] Running OCR with ${ocrTier}...`);
@@ -371,6 +505,8 @@ export class PipelineOrchestrator {
           pageWidth,
           pageHeight,
           sfxPolicy: popupState?.sfxPolicy,
+          ...(handled.length > 0 ? { handled } : {}),
+          ...(join ? { across: join.cut } : {}),
         },
         ownership,
         onOcrLifecycle: makeLifecycle('ocr', ocrTier),
@@ -382,14 +518,19 @@ export class PipelineOrchestrator {
         console.log(`[PipelineOrchestrator] OCR stage complete in ${ocrDuration}ms.`);
       }
       
+      if (join && !join.found(ocrResult.boxes, inpaintTier === 'lama-koharu' && nativeEngine.pageOf(imageBuffer) !== null)) return '';
+
       if (!ocrResult.texts || ocrResult.texts.length === 0) {
         console.log(`[PipelineOrchestrator] No text detected in image.`);
+        const untouched = rawCanvas && rawCtx && await this.drawSeams(rawCtx, seams)
+          ? await encodeCanvasFast(rawCanvas, rawImageBlob.type === 'image/jpeg')
+          : rawImageBlob;
         // If no text, we just save the image as is for translated
         const imageId = await storedImageId();
         await db.images.update(imageId, {
           // Nothing was erased, so the delivered page is the source page. Persisting it keeps the
           // recovery path in the background able to hand this job's output to its tab.
-          bakedImageBlob: rawImageBlob
+          bakedImageBlob: untouched
         });
         // Clear stale blocks from a prior run on this image (same dedup rule as the main path).
         await db.textBlocks.where({ imageId }).delete();
@@ -399,7 +540,7 @@ export class PipelineOrchestrator {
         return new Promise<string>((resolve) => {
           const reader = new FileReader();
           reader.onloadend = () => resolve(reader.result as string);
-          reader.readAsDataURL(rawImageBlob);
+          reader.readAsDataURL(untouched);
         });
       }
 
@@ -864,6 +1005,11 @@ export class PipelineOrchestrator {
         if (info) renderInfoByOcrIndex.set(itemOcrIndices[k], info);
       }
       
+      if (join) {
+        if (rawCanvas) join.drawn(rawCanvas, canvas);
+        return '';
+      }
+      await this.drawSeams(ctx, seams);
       mark('drawn');
       // Native variant (speed): a JPEG of quality 0.95 is encoded in a fraction of a PNG's time; a page with
       // transparency stays a PNG.
@@ -1012,6 +1158,7 @@ export class PipelineOrchestrator {
       return bakedBase64;
 
     } catch (error) {
+      if (join) throw error; // the page itself goes on
       console.error(`[PipelineOrchestrator] Pipeline failed for job ${jobId}:`, error);
       await db.translationJobs.update(jobId, { status: 'error' });
       try {

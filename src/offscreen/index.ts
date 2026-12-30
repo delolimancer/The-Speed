@@ -4,6 +4,7 @@ import type {
   ModelInitializationStage,
   ProcessJobMessage,
   PopupState,
+  StripPlace,
 } from '../shared/types';
 import { pipelineOrchestrator } from './services/PipelineOrchestrator';
 import { translationManager } from './services/TranslationManager';
@@ -83,7 +84,7 @@ chrome.runtime.onMessage.addListener((message: ProcessJobMessage | any, _sender:
     }, JOB_HEARTBEAT_INTERVAL_MS);
 
     // We run this asynchronously so we don't block the listener
-    runTranslationPipeline(jobId, message.payload.handedOver === true)
+    runTranslationPipeline(jobId, message.payload.handedOver === true, message.payload.strip)
       .then((bakedBase64) => sendResponse({ status: 'success', bakedBase64 }))
       .catch((err) => sendResponse({ status: 'error', error: err.message }))
       .finally(() => clearInterval(heartbeat));
@@ -654,7 +655,7 @@ async function handleGetModelStatuses(modelIds: string[]): Promise<{
 /**
  * Executes the Translation Pipeline Orchestrator for a given job.
  */
-async function runTranslationPipeline(jobId: number, handedOver = false): Promise<string> {
+async function runTranslationPipeline(jobId: number, handedOver = false, strip?: StripPlace): Promise<string> {
   /**
    * Sends an addressed model-initialization lifecycle event to background.
    *
@@ -680,7 +681,7 @@ async function runTranslationPipeline(jobId: number, handedOver = false): Promis
     });
   };
 
-  return await pipelineOrchestrator.runPipeline(jobId, reportInitialization, handedOver);
+  return await pipelineOrchestrator.runPipeline(jobId, reportInitialization, handedOver, strip);
 }
 
 // Background owns startup downloads so they share queueing, deduplication, and error reporting.

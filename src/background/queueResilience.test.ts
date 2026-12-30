@@ -649,6 +649,28 @@ describe('WebGPU crash recovery', () => {
     expect(stored?.rawImageBlob).toBeTruthy();
   });
 
+  it('sends a picture of a strip along with its place, and hands its neighbours over once downloaded', async () => {
+    const upper = 'https://cdn.example.com/strip_1.webp', lower = 'https://cdn.example.com/strip_2.webp';
+    const download = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(new Blob([String(url)])));
+    const jobs: any[] = [];
+    const send = vi.mocked((globalThis as any).chrome.runtime.sendMessage), usual = send.getMockImplementation();
+    send.mockImplementation((message: any, ...rest: any[]) => { if (message.type === 'PROCESS_JOB') jobs.push(message.payload); return (usual as any)?.(message, ...rest); });
+    offscreenState.sendMessageBehavior = 'pong';
+
+    await queueTranslation(upper, 12, false, undefined, false, { below: lower, above: 'javascript:alert(1)' });
+    const job = await db.translationJobs.where('srcUrl').equals(upper).first();
+    expect([job?.above, job?.below]).toEqual([undefined, lower]);
+    expect(await waitForJobTerminalStatus(job!.id!)).toBe('completed');
+    expect(jobs[0].strip).toEqual({ url: upper, above: undefined, below: lower });
+
+    // The next page of the strip takes the picture that is already here.
+    await queueTranslation(lower, 12, false, undefined, false, { above: upper });
+    expect(await waitForJobTerminalStatus((await db.translationJobs.where('srcUrl').equals(lower).first())!.id!)).toBe('completed');
+    expect(download.mock.calls.map(([url]) => String(url)).sort()).toEqual([upper, lower]);
+    download.mockRestore();
+    send.mockImplementation(usual as any);
+  });
+
   it('keeps a live offscreen document when a job merely ran out of budget', async () => {
     const mockBlob = new Blob(['mock'], { type: 'image/png' });
     const jobId = (await db.translationJobs.add({

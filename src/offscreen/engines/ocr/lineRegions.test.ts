@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { adoptAdjoiningLines, columnBorder, cutColumns, findRowGaps, hasInk, type LineShape } from './lineRegions';
+import { adoptAdjoiningLines, columnBorder, cutColumns, findRowGaps, hasInk, type LineShape, takeInBalloonLines } from './lineRegions';
 
 const line = (x: number, y: number, w: number, h: number, words: [number, number][] = [[x, x + w]], letters = 5): LineShape =>
   ({ box: { x, y, w, h }, words: words.map(([a, b]) => ({ x: a, y, w: b - a, h })), letters });
@@ -74,5 +74,29 @@ describe('rows OneOCR left out', () => {
     expect(hasInk(image(() => false), box)).toBe(false);
     expect(hasInk(image((x, y) => x % 10 < 2 && y > 8 && y < 30), box)).toBe(true);
     expect(hasInk(image((_, y) => y < 2), box)).toBe(false);
+  });
+});
+
+describe('takeInBalloonLines', () => {
+  const line = (x: number, y: number, w: number, h: number) => ({ box: { x, y, w, h }, words: [], letters: 4 });
+  const balloon = { x: 700, y: 80, w: 300, h: 440 };
+
+  it('grows the region of one column over the rest of the speech, column by column', () => {
+    const lines = [line(860, 150, 50, 290), line(805, 150, 50, 190), line(750, 150, 50, 140)];
+    const grown = takeInBalloonLines([{ x: 855, y: 145, w: 60, h: 300 }], lines, [balloon]);
+    expect(grown).toEqual({ regions: [{ x: 750, y: 145, w: 165, h: 300 }], apart: [], taken: 2 });
+  });
+
+  it('keeps a line far from the region apart, as another speech of the balloon', () => {
+    const grown = takeInBalloonLines([{ x: 720, y: 400, w: 60, h: 100 }], [line(930, 100, 50, 200)], [balloon]);
+    expect(grown.apart).toEqual([{ x: 930, y: 100, w: 50, h: 200 }]);
+    expect(grown.regions).toEqual([{ x: 720, y: 400, w: 60, h: 100 }]);
+  });
+
+  it('leaves alone what is outside the balloon, and balloons without a region', () => {
+    const region = { x: 855, y: 145, w: 60, h: 300 };
+    const outside = [line(400, 700, 200, 60), line(980, 200, 100, 60)];
+    expect(takeInBalloonLines([region], outside, [balloon])).toEqual({ regions: [region], apart: [], taken: 0 });
+    expect(takeInBalloonLines([region], [line(100, 900, 50, 200)], [balloon, { x: 50, y: 850, w: 200, h: 300 }]).taken).toBe(0);
   });
 });

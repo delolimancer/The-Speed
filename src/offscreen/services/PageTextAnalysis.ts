@@ -15,7 +15,7 @@
  * real font fit while another caller may resolve frames without one, so the accept rule belongs to the caller.
  */
 import type { BubbleGeometry } from '../engines/bubble/BaseBubbleEngine';
-import type { OcrResult } from '../engines/ocr/BaseOcrEngine';
+import type { OcrBox, OcrResult } from '../engines/ocr/BaseOcrEngine';
 import type { InitializationLifecycleCallback } from './OcrManager';
 import type { OcrManager } from './OcrManager';
 import type { PageBubbleOwnership } from './PageBubbleOwnership';
@@ -35,6 +35,10 @@ export interface PageTextAnalysisInput {
     pageWidth?: number;
     pageHeight?: number;
     sfxPolicy?: SfxPolicyId;
+    /** Speeches across a cut between two pictures, translated with the joined picture (pageSeams.ts). */
+    handled?: OcrBox[];
+    /** Row of the cut in a joined picture: only speeches across it are taken. */
+    across?: number;
   };
   /** Ownership policy; omitted for the disabled bubble tier, which merges the page as one bucket. */
   ownership?: PageBubbleOwnership;
