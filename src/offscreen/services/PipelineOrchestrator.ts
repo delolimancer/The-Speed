@@ -405,6 +405,8 @@ export class PipelineOrchestrator {
     handedOver = false,
     strip?: StripPlace,
     part?: PartRun,
+    /** Told once the models are done with the page; a page that needs them to the end does not tell. */
+    onModelsFree: (() => void) | undefined = part?.modelsFree,
   ): Promise<string> {
     const activeInits = new Map<string, { stage?: ModelInitializationStage; modelName?: string }>();
     const makeLifecycle = (defaultStage: ModelInitializationStage, defaultModel?: string): InitializationLifecycleCallback => {
@@ -826,7 +828,7 @@ export class PipelineOrchestrator {
           baseImageForInpaint = await executeColorization();
           return executeInpainting(baseImageForInpaint);
         })();
-        void cleanedPromise.then(() => { cleanedReady = true; part?.modelsFree?.(); });
+        void cleanedPromise.then(() => { cleanedReady = true; onModelsFree?.(); });
         await Promise.race([requestSent, translationPromise, new Promise((resolve) => setTimeout(resolve, 60))]);
         mark('request');
         detectColors();

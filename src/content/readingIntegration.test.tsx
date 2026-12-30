@@ -244,6 +244,57 @@ describe('real content reading shortcut wiring', () => {
     expect(toggleBtn?.getAttribute('data-lat-showing')).toBe('original');
   });
 
+  it('asks for the pages to come before the ones already passed, and changes the order when the reader turns a page', async () => {
+    let shift = 0;
+    const spread = (name: string, left: number) => {
+      const target = image(`https://example.com/${name}.png`);
+      target.surfaceElement.getBoundingClientRect = () => ({ left: left + shift, top: 0, right: left + shift + 480, bottom: 680, width: 480, height: 680 } as DOMRect);
+      return target;
+    };
+    // A reader that turns to the left, opened on the third page.
+    media.targets = [spread('p1', 160 + 2 * innerWidth), spread('p2', 160 + innerWidth), spread('p3', 160), spread('p4', 160 - innerWidth), spread('p5', 160 - 2 * innerWidth)];
+    state.isAuto = true;
+    const observers: Array<{ margin?: string; report: (entries: unknown[]) => void }> = [];
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(report: (entries: unknown[]) => void, options?: { rootMargin?: string }) { observers.push({ report, margin: options?.rootMargin }); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    await mount('hover');
+    const seen = (isIntersecting: boolean, ...pages: MediaTarget[]) => pages.map(({ surfaceElement }) => ({ target: surfaceElement, isIntersecting }));
+    await act(async () => { observers.find(({ margin }) => margin)!.report(seen(true, ...media.targets)); });
+
+    const sent = (type: string) => sendMessage.mock.calls.map(([message]) => message).filter((m) => m?.type === type);
+    const name = (url: string) => url.split('/').pop()!.replace('.png', '');
+    const asked = sent('TRANSLATE_IMAGE');
+    expect(asked.map((m) => name(m.url))).toEqual(['p3', 'p4', 'p5', 'p2', 'p1']);
+    expect(asked.map((m) => m.priority)).toEqual([...asked.map((m) => m.priority)].sort((a, b) => b - a));
+    expect(new Set(asked.map((m) => m.priority)).size).toBe(5);
+
+    shift = innerWidth; // one page further
+    await act(async () => { observers.find(({ margin }) => !margin)!.report([...seen(false, media.targets[2]), ...seen(true, media.targets[3])]); });
+    const ordered = sent('PRIORITIZE_IMAGES').pop();
+    expect(ordered.urls.map(name)).toEqual(['p4', 'p5', 'p3', 'p2', 'p1']);
+    expect(ordered.priorities).toEqual([...ordered.priorities].sort((a: number, b: number) => b - a));
+    expect(ordered.priorities[0]).toBeGreaterThanOrEqual(asked[0].priority);
+
+    // A page that comes within reach is asked for, and the waiting ones are numbered anew with it: it must not pass them.
+    media.targets.push(spread('p6', 160 - 3 * innerWidth));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); window.dispatchEvent(new Event('resize')); await new Promise((resolve) => setTimeout(resolve, 350)); });
+    await act(async () => { observers.find(({ margin }) => margin)!.report(seen(true, media.targets[5])); });
+    const late = sent('TRANSLATE_IMAGE').pop(), renumbered = sent('PRIORITIZE_IMAGES').pop();
+    expect(name(late.url)).toBe('p6');
+    expect(renumbered.priorities[renumbered.urls.map(name).indexOf('p5')]).toBeGreaterThan(late.priority);
+
+    // The page left behind loses its place to more urgent ones, and is asked for again as soon as there is room.
+    const requests = (page: string) => sent('TRANSLATE_IMAGE').filter((m) => name(m.url) === page).length;
+    await deliver({ type: 'PAGES_PUT_OFF', urls: [media.targets[0].srcUrl] });
+    expect(requests('p1')).toBe(1);
+    await deliver({ type: 'IMAGE_TRANSLATED', payload: { originalUrl: 'https://example.com/another.png', bakedBase64: 'data:image/png;base64,AA==', jobId: 1 } });
+    expect(requests('p1')).toBe(2);
+  });
+
   it('shows a pinned spinner for an auto-translated visible image', async () => {
     const target = image('https://example.com/auto.png');
     media.targets = [target];

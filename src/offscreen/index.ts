@@ -681,7 +681,12 @@ async function runTranslationPipeline(jobId: number, handedOver = false, strip?:
     });
   };
 
-  return await pipelineOrchestrator.runPipeline(jobId, reportInitialization, handedOver, strip);
+  /** The next page can be read while this one waits for the translator. */
+  const reportModelsFree = (): void => {
+    chrome.runtime.sendMessage({ type: 'JOB_MODELS_FREE', target: 'background', source: 'offscreen', payload: { jobId } }).catch(() => {});
+  };
+
+  return await pipelineOrchestrator.runPipeline(jobId, reportInitialization, handedOver, strip, undefined, reportModelsFree);
 }
 
 // Background owns startup downloads so they share queueing, deduplication, and error reporting.

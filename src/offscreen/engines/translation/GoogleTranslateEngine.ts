@@ -14,6 +14,10 @@ const MAX_ASKED_AGAIN = 4;
 /** Maximum wait before one Google client attempt yields to fallback handling. */
 const GOOGLE_TRANSLATE_TIMEOUT_MS = 8_000;
 
+/** After Google answers "too many requests" every request waits this long; the refused one is then sent once more. */
+const RATE_LIMIT_REST_MS = 1_500;
+let restUntil = 0;
+
 /**
  * Prefix format for text block delimiters.
  * Uses special bracket symbols '⟦' and '⟧' which Google Translate preserves during translation.
@@ -142,6 +146,21 @@ export class GoogleTranslateEngine implements ITranslationEngine {
     return finalResults;
   }
 
+  /** Asks Google, politely: pages are translated several at a time, and a refused page would stay as it is drawn. */
+  private async translateSingle(text: string, sourceLang: string, targetLang: string): Promise<string> {
+    for (let isSecond = false; ; isSecond = true) {
+      const rest = restUntil - Date.now();
+      if (rest > 0) await new Promise((resolve) => setTimeout(resolve, rest));
+      try {
+        return await this.ask(text, sourceLang, targetLang);
+      } catch (error) {
+        if (isSecond || !/: 429\b/.test((error as Error)?.message ?? '')) throw error;
+        console.warn('[GoogleTranslateEngine] Too many requests; waiting before the next one.');
+        restUntil = Math.max(restUntil, Date.now() + RATE_LIMIT_REST_MS);
+      }
+    }
+  }
+
   /**
    * Executes a single HTTP fetch request to the Google Translate endpoint.
    * Uses dict-chrome-ex as the primary client token with fallback to gtx.
@@ -151,7 +170,7 @@ export class GoogleTranslateEngine implements ITranslationEngine {
    * @param {string} targetLang - Target language code.
    * @returns {Promise<string>} Translated string result.
    */
-  private async translateSingle(text: string, sourceLang: string, targetLang: string): Promise<string> {
+  private async ask(text: string, sourceLang: string, targetLang: string): Promise<string> {
     const sl = sourceLang === 'auto' ? 'auto' : sourceLang;
     const clients = ['dict-chrome-ex', 'gtx'];
     let lastError: Error | null = null;

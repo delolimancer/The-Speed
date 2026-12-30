@@ -47,6 +47,50 @@ export function planPagesAhead<T extends Pick<MediaTarget, 'surfaceElement'>>(
   };
 }
 
+/** A page that shows less than this at the edge of the screen is not being read. */
+const MIN_SHOWN_PX = 5;
+
+/**
+ * Puts pages in the order in which they should be ready: on screen, still to come, already passed.
+ *
+ * Below the screen is ahead and above it is behind. Beside it depends on the direction of the reader, so there the
+ * document decides (see planPagesAhead), seen from the picture that fills most of the screen: covers and adverts around the
+ * reader are on screen too, at either end of the document. Within a group the nearest page is first.
+ *
+ * @param pages - Pages to order; detached ones are left out.
+ * @param width - Viewport width.
+ * @param height - Viewport height.
+ * @returns The pages, the most urgent one first.
+ */
+export function inReadingOrder<T extends Pick<MediaTarget, 'surfaceElement'>>(
+  pages: Iterable<T>,
+  width = window.innerWidth,
+  height = window.innerHeight,
+): T[] {
+  const follows = (a: Element, b: Element): boolean => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  const placed = [...pages].filter((page) => page.surfaceElement.isConnected)
+    .sort((a, b) => (follows(a.surfaceElement, b.surfaceElement) ? -1 : 1))
+    .map((page) => {
+      const { left, right, top, bottom } = page.surfaceElement.getBoundingClientRect();
+      const beside = Math.max(0, left - width, -right);
+      const beyond = Math.max(0, top - height, -bottom);
+      const shownWidth = Math.min(right, width) - Math.max(left, 0);
+      const shownHeight = Math.min(bottom, height) - Math.max(top, 0);
+      const shown = shownWidth >= MIN_SHOWN_PX && shownHeight >= MIN_SHOWN_PX ? shownWidth * shownHeight : 0;
+      return { page, top, bottom, shown, distance: beside + beyond };
+    });
+  const open = placed.reduce<(typeof placed)[number] | undefined>((most, entry) => (entry.shown > (most?.shown ?? 0) ? entry : most), undefined);
+  const groupOf = ({ page, top, bottom, shown }: (typeof placed)[number]): number => {
+    if (shown > 0) return 0;
+    if (top >= height) return 1;
+    if (bottom <= 0) return 2;
+    return !open || follows(open.page.surfaceElement, page.surfaceElement) ? 1 : 2;
+  };
+  return placed.map((entry) => ({ ...entry, group: groupOf(entry) }))
+    .sort((a, b) => a.group - b.group || (a.group === 0 ? 0 : a.distance - b.distance))
+    .map(({ page }) => page);
+}
+
 /**
  * Describes a downloaded page that the reader keeps hidden (page-flip readers preload the next pages that way).
  *

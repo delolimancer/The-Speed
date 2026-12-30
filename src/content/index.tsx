@@ -38,7 +38,7 @@ import {
   resolveMediaTargetAtPoint,
   type MediaTarget,
 } from './mediaTargets';
-import { createHiddenPageTarget, planPagesAhead } from './aheadPlanner';
+import { createHiddenPageTarget, inReadingOrder, planPagesAhead } from './aheadPlanner';
 import { AHEAD_PAGES, NATIVE_ENGINE } from '../shared/variant';
 import { GALLERY_AHEAD_PAGES, galleryAddress, isGalleryPicture, isGalleryPreview, pictureKey, PictureSet, samePicture } from '../shared/gallery';
 import { currentGallery } from './galleryPages';
@@ -1782,6 +1782,10 @@ function GlobalOverlay() {
     const translatedSources = new WeakSet<Element>();
     const retryScheduler = createAutoTranslateRetryScheduler();
     const targetsBySurface = new WeakMap<HTMLElement, MediaTarget>();
+    /** Pages within reach of the reader (AUTO_TRANSLATE_LOOKAHEAD), and how urgent each of them is. */
+    const nearPages = new Map<Element, MediaTarget>();
+    let urgency = new Map<string, number>();
+    let lastOrder = '';
     /** Pages the full queue refused, by address. */
     const waitingTargets = new Map<string, MediaTarget>();
     const observedMutationRoots = new WeakSet<Node>();
@@ -1810,7 +1814,7 @@ function GlobalOverlay() {
       if (target.surfaceElement.getBoundingClientRect().width > 0) rememberPendingImage(srcUrl, target);
       setTranslatingUrls((current) => new Set(current).add(srcUrl));
       const onScreen = distanceToScreen(target.surfaceElement) === 0;
-      const rank = priority ?? (onScreen ? Date.now() : undefined);
+      const rank = priority ?? urgency.get(srcUrl) ?? (onScreen ? Date.now() : undefined);
       const strip = askWithNeighbours(target.imgElement, srcUrl, true, (url) => Boolean(findFinishedTranslation(url)));
       chrome.runtime.sendMessage({ type: 'TRANSLATE_IMAGE', url: srcUrl, ...inStrip(strip), ...(rank ? { priority: rank } : {}), ...(onScreen ? { onScreen } : {}) }, (response) => {
         const failure = chrome.runtime.lastError?.message
@@ -1876,6 +1880,27 @@ function GlobalOverlay() {
       dispatchAutoTranslate(target, srcUrl, priority);
     };
 
+    /**
+     * The page on screen is translated first, then the ones to come, and the ones already passed last. Switched on in the
+     * middle of a chapter, the pages behind the reader used to run before the next ones, which then came too late.
+     */
+    const orderQueue = (): void => {
+      const near = inReadingOrder(nearPages.values()).map(({ srcUrl }) => srcUrl);
+      const order = near.join('\n');
+      if (order === lastOrder) return;
+      lastOrder = order;
+      // All of them together: a newcomer with a number of its own time would pass the ones that wait since before.
+      const at = Date.now();
+      urgency = new Map(near.map((url, index) => [url, at - index]));
+      const urls = near.filter((url) => queuedUrls.has(url) && !findFinishedTranslation(url));
+      if (urls.length === 0) return;
+      try {
+        chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGES', urls, priorities: urls.map((url) => urgency.get(url)) }, () => void chrome.runtime.lastError);
+      } catch {
+        // Extension context invalidated.
+      }
+    };
+
     // Pages after the visible ones, translated while the reader reads (AHEAD_PAGES > 0).
     const knownPages = new Map<HTMLElement, MediaTarget>();
     let planTimeoutId: number | null = null;
@@ -1896,7 +1921,7 @@ function GlobalOverlay() {
         pages.forEach((page, index) => queueVisibleImage(page, now - index));
         if (waiting.length === 0) return;
         try {
-          chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGES', urls }, () => void chrome.runtime.lastError);
+          chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGES', urls, priorities: urls.map((_, index) => now - index) }, () => void chrome.runtime.lastError);
         } catch {
           // Extension context invalidated.
         }
@@ -1944,7 +1969,7 @@ function GlobalOverlay() {
           });
         });
         try {
-          chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGES', urls: wanted }, () => void chrome.runtime.lastError);
+          chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGES', urls: wanted, priorities: wanted.map((_, index) => now - index) }, () => void chrome.runtime.lastError);
         } catch {
           // Extension context invalidated.
         }
@@ -1960,22 +1985,46 @@ function GlobalOverlay() {
     };
     chrome.runtime.onMessage.addListener(onAdvanceFailure);
 
-    /** A finished page leaves room in the queue: the nearest one that was refused takes it, instead of waiting seconds. */
+    /** A finished page leaves room in the queue: the most urgent one that was refused takes it, instead of waiting seconds. */
     const onRoomInQueue = (message: any): void => {
       if (message?.type !== 'IMAGE_TRANSLATED' && (message?.type !== 'TRANSLATION_ERROR' || isQueueFullError(message.payload?.error))) return;
+      orderQueue();
       const next = retryScheduler.pendingUrls()
-        .map((url) => ({ url, distance: distanceToScreen(waitingTargets.get(url)?.surfaceElement) }))
-        .sort((a, b) => a.distance - b.distance)[0];
+        .map((url) => ({ url, urgency: urgency.get(url) ?? 0, distance: distanceToScreen(waitingTargets.get(url)?.surfaceElement) }))
+        .sort((a, b) => b.urgency - a.urgency || a.distance - b.distance)[0];
       if (next) retryScheduler.runNow(next.url);
     };
     chrome.runtime.onMessage.addListener(onRoomInQueue);
 
+    /** Pages that lost their place in the queue: like refused ones they wait for room, or until the reader comes back to them. */
+    const onPutOff = (message: any): void => {
+      if (message?.type !== 'PAGES_PUT_OFF' || !Array.isArray(message.urls)) return;
+      for (const url of message.urls as string[]) {
+        translatedRegistry.forget(url);
+        const target = [...nearPages.values()].find(({ srcUrl }) => srcUrl === url);
+        if (target && retryScheduler.schedule(url, () => dispatchAutoTranslate(target, url))) {
+          waitingTargets.set(url, target);
+          continue;
+        }
+        queuedUrls.delete(url);
+        forgetPendingImage(url);
+      }
+      setTranslatingUrls((current) => new Set([...current].filter((url) => !message.urls.includes(url))));
+    };
+    chrome.runtime.onMessage.addListener(onPutOff);
+
     const intersectionObserver = new IntersectionObserver((entries) => {
-      // The nearest first: the queue takes only a few, and a page has to be ready before the ones behind it.
-      const near = entries.filter((entry) => entry.isIntersecting)
-        .map(({ target }) => ({ target: targetsBySurface.get(target as HTMLElement), distance: distanceToScreen(target) }))
-        .sort((a, b) => a.distance - b.distance);
-      for (const { target } of near) if (target) queueVisibleImage(target);
+      const arrived = new Set<Element>();
+      for (const { target: surface, isIntersecting } of entries) {
+        const target = targetsBySurface.get(surface as HTMLElement);
+        if (isIntersecting && target) {
+          nearPages.set(surface, target);
+          arrived.add(surface);
+        } else nearPages.delete(surface);
+      }
+      orderQueue();
+      // The most urgent first: the queue takes only a few.
+      for (const target of inReadingOrder(nearPages.values())) if (arrived.has(target.surfaceElement)) queueVisibleImage(target);
       // Readers that turn pages sideways cut them off at their own frame: scrollMargin looks past it.
     }, { rootMargin: AUTO_TRANSLATE_LOOKAHEAD, scrollMargin: AUTO_TRANSLATE_LOOKAHEAD } as IntersectionObserverInit);
 
@@ -1985,16 +2034,14 @@ function GlobalOverlay() {
       planGallery();
       for (const entry of entries) {
         const target = targetsBySurface.get(entry.target as HTMLElement);
-        if (!entry.isIntersecting || !target || !queuedUrls.has(target.srcUrl)) continue;
-        if (retryScheduler.hasPending(target.srcUrl)) {
-          retryScheduler.runNow(target.srcUrl);
-          continue;
-        }
-        try {
-          chrome.runtime.sendMessage({ type: 'PRIORITIZE_IMAGE', url: target.srcUrl }, () => void chrome.runtime.lastError);
-        } catch {
-          // Extension context invalidated.
-        }
+        if (entry.isIntersecting && target) nearPages.set(entry.target, target);
+      }
+      orderQueue();
+      for (const entry of entries) {
+        const target = targetsBySurface.get(entry.target as HTMLElement);
+        if (!entry.isIntersecting || !target) continue;
+        if (retryScheduler.hasPending(target.srcUrl)) retryScheduler.runNow(target.srcUrl);
+        else queueVisibleImage(target); // put off, or refused too often, while it was out of sight
       }
     });
 
@@ -2184,6 +2231,7 @@ function GlobalOverlay() {
       try {
         chrome.runtime.onMessage.removeListener(onAdvanceFailure);
         chrome.runtime.onMessage.removeListener(onRoomInQueue);
+        chrome.runtime.onMessage.removeListener(onPutOff);
       } catch {
         // Extension context invalidated.
       }

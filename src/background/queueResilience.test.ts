@@ -694,6 +694,20 @@ describe('WebGPU crash recovery', () => {
   });
 
 describe('queue capacity limit', () => {
+  it('lets the page being read in ahead of the ones left behind, and says which of those are put off', async () => {
+    const now = Date.now(), page = (n: number) => `blob:https://reader.example/${n}`;
+    const running = await db.translationJobs.add({ timestamp: now, status: 'processing', srcUrl: page(0), tabId: 5 } as any); // keeps the queue waiting
+    for (let n = 1; n <= 6; n++) await db.translationJobs.add({ timestamp: now, status: 'queued', srcUrl: page(n), tabId: 5, priority: n } as any);
+
+    expect((await queueTranslation(page(7), 5, false, 3)).status).toBe('queued'); // four are at least as urgent
+    expect((await queueTranslation(page(8), 5, false, 100)).status).toBe('queued');
+    const left = (await db.translationJobs.where('status').equals('queued').toArray()).map(({ srcUrl }) => srcUrl);
+    expect(left).toEqual([3, 4, 5, 6, 7, 8].map(page));
+    expect((globalThis as any).chrome.tabs.sendMessage).toHaveBeenCalledWith(5, { type: 'PAGES_PUT_OFF', urls: [page(1)] });
+    expect((globalThis as any).chrome.tabs.sendMessage).toHaveBeenCalledWith(5, { type: 'PAGES_PUT_OFF', urls: [page(2)] });
+    await db.translationJobs.delete(running as number);
+  });
+
   it('rejects additional requests when the queue reaches configured maximum capacity', async () => {
     // Set popupState concurrency to 8 (Koharu surgery: settings below the look-ahead floor of 6 rise to it)
     (globalThis as any).chrome.storage.local.get.mockResolvedValue({

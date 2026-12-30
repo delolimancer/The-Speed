@@ -20,7 +20,9 @@ import { normalizeDisabledDomains, normalizeSiteRules, isDomainDisabled } from '
 import { registerReadingCommands } from './readingCommands';
 import {
   classifyQueueAdmission,
+  countCompeting,
   pickNextQueuedJob,
+  pickPutOffJobs,
   resolveQueueCapacity,
   runBatchQueue,
   toTranslationAck,
@@ -362,6 +364,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     noteOffscreenActivity();
     const reportedJobId = message.payload?.jobId;
     if (Number.isInteger(reportedJobId)) noteJobActivity(reportedJobId);
+    if (message.type === 'JOB_MODELS_FREE') {
+      const run = runs.get(reportedJobId);
+      if (run) {
+        run.isModelsFree = true;
+        processQueue();
+      }
+      return false;
+    }
   }
 
   if (
@@ -453,23 +463,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'PRIORITIZE_IMAGE') {
-    const srcUrl = message.payload?.srcUrl || message.url;
-    if (srcUrl) {
-      const same = isGalleryPicture(srcUrl)
-        ? db.translationJobs.where('status').equals('queued').filter((job) => pictureKey(job.srcUrl ?? '') === pictureKey(srcUrl))
-        : db.translationJobs.where('srcUrl').equals(srcUrl).filter((job) => job.status === 'queued');
-      same.modify({ priority: Date.now() })
-        .catch((error) => console.warn('[Background] Could not prioritize image:', error));
-    }
-    sendResponse({ status: 'success' });
-    return false;
-  }
-
   if (message.type === 'PRIORITIZE_IMAGES' && Array.isArray(message.urls)) {
     // What is on screen, then the pages after it: run in this order, before pages left over from elsewhere.
+    // The page names the priorities: the same numbers go with requests that are still on their way here.
     const now = Date.now();
-    const order = new Map<string, number>((message.urls as string[]).map((url, index) => [pictureKey(url), now - index]));
+    const order = new Map<string, number>((message.urls as string[]).map((url, index) => [pictureKey(url), Number(message.priorities?.[index]) || now - index]));
     db.translationJobs.where('status').equals('queued').filter((job) => order.has(pictureKey(job.srcUrl ?? '')))
       .modify((job) => { job.priority = order.get(pictureKey(job.srcUrl!)); })
       .catch((error) => console.warn('[Background] Could not order the queue:', error));
@@ -723,6 +721,39 @@ chrome.runtime.onInstalled.addListener(async () => {
 // Atomic locks
 let creatingOffscreenPromise: Promise<void> | null = null;
 let isProcessingQueue = false;
+/** The queue was asked to go on while it was looking: something may have changed since. */
+let isQueueAskedAgain = false;
+/** Failed pages that are being dealt with; until then nobody knows whether the offscreen document lives on. */
+let recoveries = 0;
+
+/**
+ * Pages in the pipeline at the same time. One of them has the models; the others wait for the translator, which takes
+ * longer than the models where the native engine does their work.
+ */
+const MAX_PAGES_AT_ONCE = 3;
+
+/** A page in the pipeline. */
+interface PageRun {
+  /** Only the translator, and the drawing after it, are still at work on it. */
+  isModelsFree: boolean;
+  /** The offscreen document it was given to (documentNumber). */
+  document: number;
+}
+const runs = new Map<number, PageRun>();
+/** Pages that were put back into the queue once because the document they were in is gone. */
+const putBackJobs = new Set<number>();
+
+let documentNumber = 0;
+let replacement: Promise<void> | null = null;
+
+/** Replaces the offscreen document, once for all pages that were in it. */
+function replaceDocument(number: number): Promise<void> {
+  if (number !== documentNumber) return replacement ?? Promise.resolve();
+  documentNumber++;
+  const work = recreateOffscreenDocument().finally(() => { if (replacement === work) replacement = null; });
+  replacement = work;
+  return work;
+}
 
 /**
  * Ensures the offscreen document is booted up and ready to receive messages.
@@ -1016,7 +1047,8 @@ export async function queueTranslation(srcUrl: string, tabId?: number, isBatch =
   const stateData = await chrome.storage.local.get(STORAGE_KEYS.POPUP_STATE);
   const popupState = stateData[STORAGE_KEYS.POPUP_STATE] as PopupState | undefined;
   const maxQueueCapacity = resolveQueueCapacity(popupState?.concurrency, isBatch, isGalleryPicture(srcUrl), onScreen);
-  const queuedCount = await db.translationJobs.where('status').equals('queued').count();
+  const waiting = await db.translationJobs.where('status').equals('queued').toArray();
+  const queuedCount = countCompeting(waiting, priority);
   const admission = classifyQueueAdmission({
     inFlight: Boolean(inFlightJob),
     inFlightIsStale: isStale,
@@ -1049,6 +1081,7 @@ export async function queueTranslation(srcUrl: string, tabId?: number, isBatch =
     ...(isPictureAddress(strip?.above) ? { above: strip.above } : {}),
     ...(isPictureAddress(strip?.below) ? { below: strip.below } : {}),
   });
+  await putOff(pickPutOffJobs(waiting, { priority, tabId }, maxQueueCapacity).map((job) => job.id!), tabId);
   // A page translated before is shown at once, without waiting for the pages in front of it.
   if ((RESULT_CACHE || isGalleryPicture(srcUrl)) && jobId !== undefined) prepareJobImage(jobId, srcUrl, tabId).catch(() => {});
   
@@ -1058,6 +1091,22 @@ export async function queueTranslation(srcUrl: string, tabId?: number, isBatch =
   // Kick off the queue processor
   processQueue();
   return admission;
+}
+
+/**
+ * Takes pages out of the queue that the reader has left behind, and tells the page, which asks again when they are read.
+ *
+ * @param jobIds - Waiting jobs; one that has started meanwhile goes on.
+ * @param tabId - Tab they belong to.
+ */
+async function putOff(jobIds: number[], tabId?: number): Promise<void> {
+  if (jobIds.length === 0) return;
+  const jobs = await db.transaction('rw', db.translationJobs, async () => {
+    const waiting = (await db.translationJobs.bulkGet(jobIds)).filter((job) => job?.status === 'queued');
+    await db.translationJobs.bulkDelete(waiting.map((job) => job!.id!));
+    return waiting;
+  });
+  if (tabId !== undefined && jobs.length > 0) chrome.tabs.sendMessage(tabId, { type: 'PAGES_PUT_OFF', urls: jobs.map((job) => job!.srcUrl) }).catch(() => {});
 }
 
 /**
@@ -1246,47 +1295,57 @@ export async function reclaimStaleJobs(): Promise<void> {
 }
 
 export async function processQueue() {
-  if (isProcessingQueue) return;
+  if (isProcessingQueue) {
+    isQueueAskedAgain = true;
+    return;
+  }
   isProcessingQueue = true;
   
   try {
-    // Reclaim slots held by dead jobs before counting capacity.
-    await reclaimStaleJobs();
-
-    // Check how many are currently active
-    const downloadingCount = await db.translationJobs.where('status').equals('downloading').count();
-    const processingCount = await db.translationJobs.where('status').equals('processing').count();
-    const activeCount = downloadingCount + processingCount;
-    
-    // Sequential Execution Guard:
-    // WebGPU and ONNX Runtime Web JSEP strictly require serialized execution on the Offscreen thread.
-    // Dispatching multiple tasks in parallel causes recursive WebGPU kernel invocation errors
-    // (e.g. kernel "[Transpose] Transpose" is not allowed to be called recursively).
-    // Therefore, exactly ONE image pipeline runs in Offscreen at a time.
-    if (activeCount >= 1) {
-      console.log(`[Background] Offscreen pipeline is busy with active job (${activeCount} running). Waiting for completion...`);
-      return;
-    }
-    
-    // Pull the queued job the reader is looking at (Koharu surgery: images queued ahead of the
-    // reader wait behind the visible one), otherwise the oldest.
-    const queued = await db.translationJobs.where('status').equals('queued').toArray();
-    const queuedJob = pickNextQueuedJob(queued);
-    if (!queuedJob || !queuedJob.id || !queuedJob.srcUrl) return;
-    
-    // Update status to prevent other queue loops from grabbing it. The timestamp is
-    // refreshed here so stale-job reclamation measures "last touched", not enqueue time.
-    await db.translationJobs.update(queuedJob.id, { status: 'downloading', timestamp: Date.now() });
-    
-    processImageTranslation(queuedJob.id, queuedJob.srcUrl, queuedJob.tabId).catch(e => {
-      console.error(`[Background] Unhandled error processing job ${queuedJob.id}:`, e);
-    });
-    
+    do {
+      isQueueAskedAgain = false;
+      await startNextPage();
+    } while (isQueueAskedAgain);
   } catch (error) {
     console.error('[Background] Error inside processQueue loop:', error);
   } finally {
     isProcessingQueue = false;
   }
+}
+
+/** Gives the most urgent waiting page to the pipeline if the models are free. */
+async function startNextPage(): Promise<void> {
+  if (recoveries > 0) return; // the queue is asked again afterwards
+  // Reclaim slots held by dead jobs before counting capacity.
+  await reclaimStaleJobs();
+
+  // Check how many are currently active
+  const active = await db.translationJobs.where('status').anyOf(['downloading', 'processing']).primaryKeys() as number[];
+  const withModels = active.filter((id) => !runs.get(id)?.isModelsFree).length;
+  
+  // Sequential Execution Guard:
+  // WebGPU and ONNX Runtime Web JSEP strictly require serialized execution on the Offscreen thread.
+  // Dispatching multiple tasks in parallel causes recursive WebGPU kernel invocation errors
+  // (e.g. kernel "[Transpose] Transpose" is not allowed to be called recursively).
+  // Therefore, exactly ONE page has the models at a time. Pages that only wait for the translator do not count.
+  if (withModels >= 1 || active.length >= MAX_PAGES_AT_ONCE) {
+    console.log(`[Background] Offscreen pipeline is busy (${active.length} running, ${withModels} with the models). Waiting...`);
+    return;
+  }
+  
+  // Pull the queued job the reader is looking at (Koharu surgery: images queued ahead of the
+  // reader wait behind the visible one), otherwise the oldest.
+  const queued = await db.translationJobs.where('status').equals('queued').toArray();
+  const queuedJob = pickNextQueuedJob(queued);
+  if (!queuedJob || !queuedJob.id || !queuedJob.srcUrl) return;
+  
+  // Update status to prevent other queue loops from grabbing it. The timestamp is
+  // refreshed here so stale-job reclamation measures "last touched", not enqueue time.
+  await db.translationJobs.update(queuedJob.id, { status: 'downloading', timestamp: Date.now() });
+  
+  processImageTranslation(queuedJob.id, queuedJob.srcUrl, queuedJob.tabId).catch(e => {
+    console.error(`[Background] Unhandled error processing job ${queuedJob.id}:`, e);
+  });
 }
 
 /** Pages in a row that brought the in-browser engine down (no memory for its models). */
@@ -1601,6 +1660,8 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
   let fetchHeartbeat: ReturnType<typeof setInterval> | undefined;
   /** The 'processing' mark, written while the page is already on its way; the final status is written after it. */
   let marked: Promise<unknown> = Promise.resolve();
+  const run: PageRun = { isModelsFree: false, document: documentNumber };
+  runs.set(jobId, run);
   try {
     // The offscreen JOB_PROGRESS heartbeat only starts when PROCESS_JOB arrives. Until then a
     // slow CDN fetch is invisible to reclaim, which would mark a healthy `downloading` job error
@@ -1697,63 +1758,94 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     processQueue();
     
   } catch (error) {
-    const errorStr = error instanceof Error ? error.message : String(error);
-
-    // A wait that ended in "no progress" is not proof the job failed: the offscreen pipeline can
-    // finish after the response channel is gone, and it writes its own terminal status. Asking the
-    // database before overwriting turns a lost response into "already done" instead of an error the
-    // UI then has to show and the user has to redo.
-    if (/made no progress/i.test(errorStr)) {
-      const finished = await db.translationJobs.get(jobId).catch(() => undefined);
-      if (respectsFinishedJob(errorStr, finished?.status)) {
-        console.warn(`[Background] Job ${jobId} finished in the offscreen document after its response was lost; delivering its page.`);
-        await deliverRecoveredJob(tabId, jobId, srcUrl);
-        processQueue();
-        return;
-      }
+    recoveries++;
+    let isSettled = false;
+    try {
+      isSettled = await recoverFrom(error, run, marked, jobId, srcUrl, tabId);
+    } finally {
+      recoveries--;
+      // Trigger queue again so the next queued image can be processed immediately
+      processQueue();
     }
-
-    console.error(`[Background] Failed to process image for job ${jobId}:`, error);
-    await marked;
-    await db.translationJobs.update(jobId, { status: 'error' });
-    announceJobStatus(jobId, 'error');
-
-    // A timeout is not corruption: a first-run weight download legitimately outlives the job
-    // budget, and recreating the document there would discard the partially loaded model and
-    // restart the download from zero. Rebuild only when the document is also unresponsive.
-    const isTimeout = /timed out|made no progress/i.test(errorStr);
-    const isUnresponsive = isTimeout ? !(await isOffscreenResponsive()) : false;
-
-    // Notify tab immediately so the user interface spinner unfreezes without delay
-    const engineGone = isUnresponsive || isEngineGone(errorStr);
-    notifyJobFailed(tabId, srcUrl, engineGone ? ENGINE_DOWN_ERROR : errorStr);
-    // Every page loads the models anew and brings the engine down again: that only makes the shortage worse.
-    if (engineGone && ++engineDownsInARow >= MAX_ENGINE_DOWNS_IN_A_ROW) await failQueuedJobs(ENGINE_DOWN_ERROR);
-
-    // Defensive Recovery: Detect if failure was a WebGPU / GPU device or critical pipeline corruption.
-    // When WebGPU crashes or gets wedged mid-kernel, the Offscreen Document's WebGPU device state is
-    // permanently corrupted. Automatically recreate the Offscreen Document so subsequent queued jobs
-    // run against a clean, fresh GPU context rather than freezing or wedging the entire extension!
-    // "message channel closed" means the job's response callback is gone while the job never
-    // answered: the document crashed, or the pipeline was stuck on a promise that can never settle
-    // (onnxruntime after a GPU out-of-memory) and Chrome garbage-collected it. That document still
-    // holds the wedged GPU state and the dead job's heartbeat timer, so it is rebuilt as well.
-    const isGpuOrPipelineCorruption = /recursively|MaxPool|ceil|device lost|Context Lost|OperationError|destroyed|pipeline failed|message channel closed/i.test(errorStr);
-    if (isGpuOrPipelineCorruption || isUnresponsive) {
-      console.warn(`[Background] Detected critical WebGPU/Offscreen corruption ("${errorStr}"). Recreating Offscreen document for clean recovery...`);
-      try {
-        await recreateOffscreenDocument();
-      } catch (recErr) {
-        console.error('[Background] Failed to recreate Offscreen document during crash recovery:', recErr);
-      }
-    }
-
-    // Trigger queue again so the next queued image can be processed immediately
-    processQueue();
-    throw error;
+    if (!isSettled) throw error;
   } finally {
     if (fetchHeartbeat) clearInterval(fetchHeartbeat);
-    // Covers a failure before the offscreen wait (its own finally normally clears this).
-    forgetJobActivity(jobId);
+    if (runs.get(jobId) === run) {
+      runs.delete(jobId);
+      // Covers a failure before the offscreen wait (its own finally normally clears this).
+      forgetJobActivity(jobId);
+    }
   }
+}
+
+/**
+ * Deals with a page whose run ended in an error.
+ *
+ * @param error - What ended it.
+ * @param run - The run.
+ * @param marked - Settles once the job is marked as processing; its final status is written after that.
+ * @returns Whether nothing is lost: the page was finished after all, or it is translated anew.
+ */
+async function recoverFrom(error: unknown, run: PageRun, marked: Promise<unknown>, jobId: number, srcUrl: string, tabId?: number): Promise<boolean> {
+  const errorStr = error instanceof Error ? error.message : String(error);
+
+  // The document went down while this page only waited for the translator: another page, or the lack of memory, is to
+  // blame. It gets one more turn in a new document.
+  if (run.isModelsFree && /message channel closed/i.test(errorStr) && !putBackJobs.has(jobId)) {
+    putBackJobs.add(jobId);
+    console.warn(`[Background] Job ${jobId} lost its document while it waited for the translator; it is translated anew.`);
+    await marked;
+    await replaceDocument(run.document).catch((recErr) => console.error('[Background] Failed to recreate Offscreen document:', recErr));
+    await db.translationJobs.update(jobId, { status: 'queued', timestamp: Date.now() });
+    return true;
+  }
+
+  // A wait that ended in "no progress" is not proof the job failed: the offscreen pipeline can
+  // finish after the response channel is gone, and it writes its own terminal status. Asking the
+  // database before overwriting turns a lost response into "already done" instead of an error the
+  // UI then has to show and the user has to redo.
+  if (/made no progress/i.test(errorStr)) {
+    const finished = await db.translationJobs.get(jobId).catch(() => undefined);
+    if (respectsFinishedJob(errorStr, finished?.status)) {
+      console.warn(`[Background] Job ${jobId} finished in the offscreen document after its response was lost; delivering its page.`);
+      await deliverRecoveredJob(tabId, jobId, srcUrl);
+      return true;
+    }
+  }
+
+  console.error(`[Background] Failed to process image for job ${jobId}:`, error);
+  await marked;
+  await db.translationJobs.update(jobId, { status: 'error' });
+  announceJobStatus(jobId, 'error');
+
+  // A timeout is not corruption: a first-run weight download legitimately outlives the job
+  // budget, and recreating the document there would discard the partially loaded model and
+  // restart the download from zero. Rebuild only when the document is also unresponsive.
+  const isTimeout = /timed out|made no progress/i.test(errorStr);
+  const isUnresponsive = isTimeout ? !(await isOffscreenResponsive()) : false;
+
+  // Notify tab immediately so the user interface spinner unfreezes without delay
+  const engineGone = isUnresponsive || isEngineGone(errorStr);
+  notifyJobFailed(tabId, srcUrl, engineGone ? ENGINE_DOWN_ERROR : errorStr);
+  // Every page loads the models anew and brings the engine down again: that only makes the shortage worse.
+  if (engineGone && ++engineDownsInARow >= MAX_ENGINE_DOWNS_IN_A_ROW) await failQueuedJobs(ENGINE_DOWN_ERROR);
+
+  // Defensive Recovery: Detect if failure was a WebGPU / GPU device or critical pipeline corruption.
+  // When WebGPU crashes or gets wedged mid-kernel, the Offscreen Document's WebGPU device state is
+  // permanently corrupted. Automatically recreate the Offscreen Document so subsequent queued jobs
+  // run against a clean, fresh GPU context rather than freezing or wedging the entire extension!
+  // "message channel closed" means the job's response callback is gone while the job never
+  // answered: the document crashed, or the pipeline was stuck on a promise that can never settle
+  // (onnxruntime after a GPU out-of-memory) and Chrome garbage-collected it. That document still
+  // holds the wedged GPU state and the dead job's heartbeat timer, so it is rebuilt as well.
+  const isGpuOrPipelineCorruption = /recursively|MaxPool|ceil|device lost|Context Lost|OperationError|destroyed|pipeline failed|message channel closed/i.test(errorStr);
+  if (isGpuOrPipelineCorruption || isUnresponsive) {
+    console.warn(`[Background] Detected critical WebGPU/Offscreen corruption ("${errorStr}"). Recreating Offscreen document for clean recovery...`);
+    try {
+      await replaceDocument(run.document);
+    } catch (recErr) {
+      console.error('[Background] Failed to recreate Offscreen document during crash recovery:', recErr);
+    }
+  }
+  return false;
 }

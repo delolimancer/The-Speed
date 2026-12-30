@@ -59,9 +59,32 @@ describe('GoogleTranslateEngine', () => {
 
   it('does not ask again after a failure, when nothing was answered', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 429, statusText: 'Too Many Requests' } as Response);
+    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' } as Response);
     expect(await engine.translate(['\u3053\u3093\u306b\u3061\u306f', '\u3079\u3064\u306b'], 'auto', 'en')).toEqual(['\u3053\u3093\u306b\u3061\u306f', '\u3079\u3064\u306b']);
     expect(global.fetch).toHaveBeenCalledTimes(2); // one request, tried with both clients
+  });
+
+  it('rests when Google has had enough, with everything else it wants to ask, and then asks once more', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let isRefusing = true;
+      global.fetch = vi.fn().mockImplementation(async () => (isRefusing
+        ? { ok: false, status: 429, statusText: 'Too Many Requests' }
+        : { ok: true, json: async () => [[['Hello', '', null, null, 10]]] }) as unknown as Response);
+      const refused = engine.translate(['\u3053\u3093\u306b\u3061\u306f'], 'auto', 'en');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(global.fetch).toHaveBeenCalledTimes(2); // with both clients
+      const next = engine.translate(['\u3079\u3064\u306b'], 'auto', 'en'); // the page after it
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      isRefusing = false;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await Promise.all([refused, next])).toEqual([['Hello'], ['Hello']]);
+      expect(global.fetch).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('batches multiple text blocks into a single combined request using delimiters', async () => {

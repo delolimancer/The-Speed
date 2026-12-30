@@ -800,6 +800,28 @@ describe('PipelineOrchestrator', () => {
     blobSpy.mockRestore();
   });
 
+  it.each([['gg-translate', true], ['webllm', false]] as const)('says that the models are free while the translator is at work (%s: %s)', async (activeEngineId, isTold) => {
+    ((db.images as any).first as any).mockResolvedValue({ id: 1, jobId: 100, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }) });
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+      callback?.({ activeInpaintId: 'simple', activeOcrId: 'v6-small', targetLang: 'en', activeEngineId });
+      return Promise.resolve() as any;
+    });
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+    let answer!: (texts: string[]) => void;
+    (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    const modelsFree = vi.fn();
+
+    const work = pipelineOrchestrator.runPipeline(100, undefined, false, undefined, undefined, modelsFree);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    if (isTold) await vi.waitFor(() => expect(modelsFree).toHaveBeenCalledTimes(1));
+    else await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(pipelineOrchestrator.getInpaintManager().eraseText).toHaveBeenCalledTimes(isTold ? 1 : 0);
+    answer(['Hello', 'World']);
+    await work;
+    expect(modelsFree).toHaveBeenCalledTimes(isTold ? 1 : 0); // a translator on the graphics card needs it to itself
+    blobSpy.mockRestore();
+  });
+
   it('calls inpaintManager.cleanup when inpaintTier is none to prevent zombie models', async () => {
     const mockImageRecord = {
       id: 10,

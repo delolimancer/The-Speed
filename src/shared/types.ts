@@ -24,7 +24,9 @@ export type MessageType =
   | 'GET_MODEL_STATUSES'   // Popup -> Background -> Offscreen
   | 'CHECK_WEBGPU_SUPPORT' // Popup -> Background -> Offscreen
   | 'PRELOAD_ACTIVE_ENGINE' // Background -> Offscreen
-  | 'PRIORITIZE_IMAGE' // Content -> Background (Koharu surgery: visible image runs before queued look-ahead)
+  | 'JOB_MODELS_FREE' // Offscreen -> Background: only the translator still works on this page, the next one may start
+  | 'PRIORITIZE_IMAGES' // Content -> Background: pages in the order in which the reader will need them
+  | 'PAGES_PUT_OFF' // Background -> Content: pages left behind that lost their place in the queue to more urgent ones
   | 'NATIVE_WAKE' // Content -> Background (native variant: a page is about to be needed)
   | 'WARM_PIPELINE' // Content -> Background -> Offscreen (Koharu surgery: load models before the first page)
   | 'START_AREA_SELECTION' // Popup/Background -> Content

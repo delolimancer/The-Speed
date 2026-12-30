@@ -7,6 +7,8 @@ import {
   MAX_INTERACTIVE_QUEUE_CAPACITY,
   QUEUE_FULL_REASON,
   classifyQueueAdmission,
+  countCompeting,
+  pickPutOffJobs,
   resolveQueueCapacity,
   pickNextQueuedJob,
   MIN_INTERACTIVE_QUEUE_CAPACITY,
@@ -57,6 +59,26 @@ describe('classifyQueueAdmission', () => {
         capacity: 3,
       })
     ).toEqual({ status: 'rejected', reason: QUEUE_FULL_REASON });
+  });
+});
+
+describe('pages left behind', () => {
+  const waiting = [{ id: 1, priority: 90, tabId: 7 }, { id: 2, priority: 70, tabId: 7 }, { id: 3, priority: 80, tabId: 7 }, { id: 4, tabId: 7 }, { id: 5, priority: 60, tabId: 8 }];
+
+  it('do not count against a more urgent page, but do against everything else', () => {
+    expect(countCompeting(waiting, 100)).toBe(0);
+    expect(countCompeting(waiting, 75)).toBe(2);
+    expect(countCompeting(waiting)).toBe(5);
+  });
+
+  it('leave the queue once it is too long, the least urgent first', () => {
+    const ids = (priority: number | undefined, capacity: number) => pickPutOffJobs(waiting, { priority, tabId: 7 }, capacity).map(({ id }) => id);
+    expect(ids(100, 6)).toEqual([]);
+    expect(ids(100, 5)).toEqual([2]);
+    expect(ids(100, 4)).toEqual([2, 3]);
+    // Never a more urgent page, one asked for by hand, or one of another tab.
+    expect(ids(85, 1)).toEqual([2, 3]);
+    expect(ids(undefined, 1)).toEqual([]);
   });
 });
 

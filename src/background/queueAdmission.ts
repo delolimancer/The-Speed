@@ -8,7 +8,7 @@
  * of silently acknowledging it.
  */
 
-import { GALLERY_AHEAD_PAGES } from '../shared/gallery';
+import { GALLERY_AHEAD_PAGES, isGalleryPicture } from '../shared/gallery';
 import { AHEAD_PAGES } from '../shared/variant';
 
 /** Upper bound for interactive (hover/crop/context-menu) queue slots. */
@@ -110,6 +110,38 @@ export function pickNextQueuedJob<T extends { id?: number; priority?: number }>(
     if (p > bp || (p === bp && (job.id ?? Infinity) < (best.id ?? Infinity))) best = job;
   }
   return best;
+}
+
+/** What is known of a waiting job here. */
+interface WaitingJob { id?: number; priority?: number; tabId?: number; srcUrl?: string }
+
+/**
+ * Pages the reader has turned past must not keep the next ones out of the queue: a request competes only with waiting jobs
+ * that are at least as urgent. Requests without a priority (a click, a whole chapter) compete with all of them.
+ *
+ * @param waiting - Jobs in 'queued' status.
+ * @param priority - Priority of the request, if any.
+ * @returns How many of them count against the request.
+ */
+export function countCompeting(waiting: WaitingJob[], priority?: number): number {
+  return waiting.filter((job) => (job.priority ?? 0) >= (priority ?? 0)).length;
+}
+
+/**
+ * Chooses the jobs that leave the queue for a more urgent page, so that it does not grow with every page skimmed over.
+ * Only pages that automatic mode asked for (they have a priority) of the same tab may leave; it asks again when they are read.
+ *
+ * @param waiting - Jobs in 'queued' status.
+ * @param request - Priority and tab of the page that was let in.
+ * @param capacity - Capacity that applied to it.
+ * @returns The least urgent jobs beyond that capacity.
+ */
+export function pickPutOffJobs<T extends WaitingJob>(waiting: T[], { priority, tabId }: Pick<WaitingJob, 'priority' | 'tabId'>, capacity: number): T[] {
+  if (!priority) return [];
+  return waiting
+    .filter((job) => job.priority && job.priority < priority && job.tabId === tabId && !isGalleryPicture(job.srcUrl ?? ''))
+    .sort((a, b) => a.priority! - b.priority!)
+    .slice(0, Math.max(0, waiting.length + 1 - capacity));
 }
 
 /** Places kept for pages on screen when the queue is full of pages asked for in advance. */
