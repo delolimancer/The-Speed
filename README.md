@@ -39,8 +39,9 @@ npm run build
 
 Then load the `dist` folder the same way.
 
-Both work as they are: PaddleOCR reads the text, and its model (about 4 MB) downloads once, right after installing. The first
-page takes several seconds longer while the models load. Two steps make it better and faster.
+Both work as they are: PaddleOCR reads the text, and its model (about 31 MB) downloads once, right after installing. It reads
+Japanese, Chinese and languages in Latin letters; Korean needs another model (13 MB), which is fetched when the first Korean
+page is met. The first page takes several seconds longer while the models load. Two steps make it better and faster.
 Both need the source.
 
 ### 1. Add OneOCR

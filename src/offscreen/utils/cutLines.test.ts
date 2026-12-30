@@ -62,6 +62,12 @@ describe('speeches across the cut between two pictures', () => {
     expect(onlyAcross(merged, undefined)).toBe(merged);
   });
 
+  it('come with the other speeches of their balloon', () => {
+    const balloon = { x: 80, y: 80, w: 260, h: 480 };
+    expect(onlyAcross(merged, 480, [balloon]).texts).toEqual(['above', 'across']);
+    expect(onlyAcross(merged, 480, [{ ...balloon, h: 120 }]).texts).toEqual(['across']); // ends above the cut
+  });
+
   it('are left out of the pictures themselves', () => {
     const lines = read(['whole', whole()], ['half', { x: 110, y: 270, w: 180, h: 30 }]);
     const result = withoutHandledLines(lines, [{ x: 100, y: 262, w: 200, h: 90 }]);

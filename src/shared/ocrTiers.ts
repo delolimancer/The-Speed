@@ -42,7 +42,7 @@ const OCR_TIER_DEFINITIONS = [
     name: 'PaddleOCR v6 Small',
     tag: 'Recommended',
     isModel: true,
-    sizeEstimate: '~4 MB',
+    sizeEstimate: '~31 MB',
     isAdvanced: false,
   },
   {
@@ -50,7 +50,7 @@ const OCR_TIER_DEFINITIONS = [
     name: 'PaddleOCR v6 Medium',
     tag: 'Higher Accuracy',
     isModel: true,
-    sizeEstimate: '~8 MB',
+    sizeEstimate: '~139 MB',
     isAdvanced: false,
   },
   {
@@ -58,7 +58,7 @@ const OCR_TIER_DEFINITIONS = [
     name: 'PaddleOCR v6 Tiny',
     tag: 'Ultra Fast',
     isModel: true,
-    sizeEstimate: '~2 MB',
+    sizeEstimate: '~6 MB',
     isAdvanced: false,
   },
   {

@@ -39,6 +39,8 @@ export interface PageTextAnalysisInput {
     handled?: OcrBox[];
     /** Row of the cut in a joined picture: only speeches across it are taken. */
     across?: number;
+    /** Keep lines too that look like lettering of the drawing. */
+    everyLine?: boolean;
   };
   /** Ownership policy; omitted for the disabled bubble tier, which merges the page as one bucket. */
   ownership?: PageBubbleOwnership;

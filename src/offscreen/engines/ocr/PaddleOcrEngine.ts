@@ -1,7 +1,8 @@
 import type { IOcrEngine, OcrResult } from './BaseOcrEngine';
 import { checkWebGPUAvailability } from '../../utils/hardware';
 import { CustomPaddleDetector } from './CustomPaddleDetector';
-import { ocrRegistry, resolveOcrTier } from './ocrRegistry';
+import { areKorean, isClear, isHangul, isUnread, linesToProbe, settle, squaresOf, type ReadLine } from './koreanReader';
+import { KOREAN_READER, ocrRegistry, resolveOcrTier } from './ocrRegistry';
 import { OcrCacheManager } from '../../services/OcrCacheManager';
 import {
   generate1DTileRects,
@@ -111,12 +112,23 @@ function toOnnxModelUrls(modelUrls: { detection: string; recognition: string; ch
   };
 }
 
+/** A model that turns cut-out lines into text, with its alphabet. */
+interface LineReader { recognitor: any; dictionary: any; isKorean: boolean }
+
+/** When the Korean model could not be loaded (offline), it is not asked for again before this. */
+const KOREAN_RETRY_MS = 60_000;
+
 export class PaddleOcrEngine implements IOcrEngine {
   private service: any = null;
   private customDetector: CustomPaddleDetector | null = null;
   private isInitialized = false;
   private isWebGpuActive = false;
   private modelPreset: string;
+  private korean: Promise<LineReader | null> | null = null;
+  private koreanFailedAt = -Infinity;
+  /** The last page was Korean, so the next one probably is: it is read with that model first. */
+  private expectsKorean = false;
+  private sourceLang: string | undefined;
 
   constructor(modelPreset: string = 'v6-small') {
     this.modelPreset = resolveOcrTier(modelPreset);
@@ -294,9 +306,11 @@ export class PaddleOcrEngine implements IOcrEngine {
    * based on the image's height and aspect ratio.
    * 
    * @param imageBuffer - Raw image ArrayBuffer.
+   * @param sourceLang - The language the reader chose; undefined when it is to be found out.
    * @returns OCR result with texts, boxes, and polygons in full-image coordinates.
    */
-  async recognize(imageBuffer: ArrayBuffer): Promise<OcrResult> {
+  async recognize(imageBuffer: ArrayBuffer, sourceLang?: string): Promise<OcrResult> {
+    this.sourceLang = sourceLang;
     if (!this.isInitialized || !this.service || !this.customDetector) {
       await this.init();
     }
@@ -463,11 +477,17 @@ export class PaddleOcrEngine implements IOcrEngine {
     cropCanvas: any,
     recognitor: any,
     ctx: any,
-    dictionary: any
+    dictionary: any,
+    isKorean = false,
   ): Promise<{ text: string; confidence: number }> {
     const bands = findCropRowBands(cropCanvas);
     if (bands.length < CROP_BAND_MIN_COUNT) {
       return recognitor.recognizeTextViaContext(cropCanvas, ctx, dictionary);
+    }
+    if (isKorean) {
+      // Hangul has room inside its letters (\uC73C), and it is written in rows: two bands are mostly one line.
+      const whole = await recognitor.recognizeTextViaContext(cropCanvas, ctx, dictionary);
+      if (isHangul(whole)) return whole;
     }
 
     let text = '';
@@ -481,15 +501,91 @@ export class PaddleOcrEngine implements IOcrEngine {
     return { text, confidence: confidenceSum / bands.length };
   }
 
+  /** Loads the Korean model beside the usual one, once. @returns Null when it cannot be had now. */
+  private koreanReader(): Promise<LineReader | null> {
+    if (this.korean) return this.korean;
+    if (typeof window === 'undefined' || performance.now() - this.koreanFailedAt < KOREAN_RETRY_MS) return Promise.resolve(null);
+    const loading = (async (): Promise<LineReader | null> => {
+      const start = performance.now();
+      const service = this.service;
+      const [{ RecognitionService }, model, dictionary] = await Promise.all([
+        import('ppu-paddle-ocr/web'),
+        OcrCacheManager.getModelBuffer(KOREAN_READER.recognitionUrl),
+        OcrCacheManager.getModelBuffer(KOREAN_READER.charactersDictionaryUrl),
+      ]);
+      const session = await service._createSession(new Uint8Array(model));
+      console.log(`[PaddleOcrEngine] Korean model ready in ${(performance.now() - start).toFixed(0)} ms.`);
+      return {
+        recognitor: new RecognitionService(session, service.options.recognition, service.options.debugging),
+        dictionary: new TextDecoder().decode(dictionary).split(/\r?\n/),
+        isKorean: true,
+      };
+    })().catch((error) => {
+      console.warn('[PaddleOcrEngine] The Korean model could not be loaded:', error);
+      this.korean = null;
+      this.koreanFailedAt = performance.now();
+      return null;
+    });
+    this.korean = loading;
+    return loading;
+  }
+
+  /**
+   * Reads the lines of a page, Korean ones with the Korean model (see koreanReader.ts).
+   *
+   * @param sourceCanvas - The page.
+   * @param polygons - Its lines.
+   */
   async recognizeCropsFromCanvas(sourceCanvas: any, polygons: { x: number; y: number }[][]): Promise<{ texts: string[]; scores: number[] }> {
+    const usual: LineReader = {
+      recognitor: this.service.recognitor, dictionary: this.service.options.recognition?.charactersDictionary, isKorean: false,
+    };
+    const asAnswer = (lines: ReadLine[]) => ({ texts: lines.map((line) => line.text), scores: lines.map((line) => line.confidence) });
+    if (polygons.length === 0) return asAnswer([]);
+    const squares = polygons.map(squaresOf);
+    const isChosen = this.sourceLang?.toLowerCase().startsWith('ko') === true;
+    const read = async (which: number[], reader: LineReader): Promise<Map<number, ReadLine>> => {
+      const lines = which.length > 0 ? await this.readLines(sourceCanvas, which.map((i) => polygons[i]), reader) : [];
+      return new Map(which.map((i, k) => [i, lines[k]]));
+    };
+    const every = polygons.map((_, i) => i);
+
+    if (isChosen || (this.expectsKorean && !this.sourceLang)) {
+      const model = await this.koreanReader();
+      if (model) {
+        const korean = await read(every, model);
+        if (isChosen || every.some((i) => isHangul(korean.get(i)!))) {
+          const usualOnes = await read(every.filter((i) => isUnread(korean.get(i)!, squares[i])), usual);
+          return asAnswer(every.map((i) => settle(korean.get(i)!, usualOnes.get(i), squares[i])));
+        }
+        const lines = await this.readLines(sourceCanvas, polygons, usual);
+        // Pictures without text, or with sound effects only, say nothing about the comic.
+        this.expectsKorean = !lines.some(isClear);
+        return asAnswer(lines);
+      }
+    }
+
+    const lines = await this.readLines(sourceCanvas, polygons, usual);
+    const probe = this.sourceLang ? [] : linesToProbe(lines, squares);
+    const model = probe.length > 0 ? await this.koreanReader() : null;
+    if (!model) return asAnswer(lines);
+    const korean = await read(probe, model);
+    if (!areKorean([...korean.values()])) return asAnswer(lines);
+    console.log('[PaddleOcrEngine] This page is Korean.');
+    this.expectsKorean = true;
+    for (const [i, line] of await read(every.filter((n) => !korean.has(n)), model)) korean.set(i, line);
+    return asAnswer(every.map((i) => settle(korean.get(i)!, lines[i], squares[i])));
+  }
+
+  /** Reads lines with one model. */
+  private async readLines(sourceCanvas: any, polygons: { x: number; y: number }[][], reader: LineReader): Promise<ReadLine[]> {
     const srcW = sourceCanvas.width;
     const srcH = sourceCanvas.height;
     const sourceCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
     const sourcePixels = sourceCtx ? sourceCtx.getImageData(0, 0, srcW, srcH).data : new Uint8ClampedArray(0);
 
-    const recognitor = this.service.recognitor;
+    const { recognitor, dictionary, isKorean } = reader;
     const ctx = recognitor.buildContext();
-    const dictionary = this.service.options.recognition?.charactersDictionary;
 
     // Track and dispose intermediate recognition output tensors
     const originalRunInference = ctx.runInference?.bind(recognitor);
@@ -513,7 +609,7 @@ export class PaddleOcrEngine implements IOcrEngine {
         for (let idx = 0; idx < polygons.length; idx++) {
           try {
             const finalCropCanvas = cropAndWarp(this.service.platform, sourceCanvas, sourcePixels, srcW, srcH, polygons[idx]);
-            const { text, confidence } = await this.recognizeCropBands(finalCropCanvas, recognitor, ctx, dictionary);
+            const { text, confidence } = await this.recognizeCropBands(finalCropCanvas, recognitor, ctx, dictionary, isKorean);
             results.push({ text, confidence });
           } catch (err: any) {
             console.error(`[PaddleOcrEngine] WebGPU recognition failed on crop ${idx}:`, err?.message || err, err);
@@ -521,28 +617,20 @@ export class PaddleOcrEngine implements IOcrEngine {
           }
         }
 
-        return {
-          texts: results.map(result => result.text),
-          scores: results.map(result => result.confidence)
-        };
+        return results;
       }
 
       const promises = polygons.map(async (poly, idx) => {
         try {
           const finalCropCanvas = cropAndWarp(this.service.platform, sourceCanvas, sourcePixels, srcW, srcH, poly);
-          return await this.recognizeCropBands(finalCropCanvas, recognitor, ctx, dictionary);
+          return await this.recognizeCropBands(finalCropCanvas, recognitor, ctx, dictionary, isKorean);
         } catch (err: any) {
           console.error(`[PaddleOcrEngine] WASM recognition failed on crop ${idx}:`, err?.message || err, err);
           throw err;
         }
       });
 
-      const results = await Promise.all(promises);
-
-      return {
-        texts: results.map(result => result.text),
-        scores: results.map(result => result.confidence)
-      };
+      return await Promise.all(promises);
     } finally {
       if (activeOutputTensor?.dispose) {
         try { activeOutputTensor.dispose(); } catch {}
@@ -588,6 +676,9 @@ export class PaddleOcrEngine implements IOcrEngine {
       await this.service.destroy();
       this.service = null;
     }
+    const korean = this.korean;
+    this.korean = null;
+    await (await korean)?.recognitor.session?.release?.();
     this.isInitialized = false;
     this.isWebGpuActive = false;
     console.log('[PaddleOcrEngine] Destroyed and memory freed.');

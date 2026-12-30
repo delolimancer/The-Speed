@@ -5,6 +5,7 @@ import { resolveOcrTier } from '../engines/ocr/ocrRegistry';
 import type { Point2D } from '../../shared/utils/geometry';
 import { Quadrilateral, Graph, calculateBoundingBox, computeMinAreaRect, polygonArea, quadrilateralCanMergeRegion, splitTextRegion, calculateBoxTiltDegrees } from '../../shared/utils/geometry';
 import { onlyAcross, withoutCutLines, withoutHandledLines } from '../utils/cutLines';
+import { koharuLayout } from '../engines/koharu/KoharuLayout';
 import { sharedPixelsOfFile } from '../utils/pagePixels';
 import { clusterLinesIntoUtterances } from '../utils/utteranceSplitter';
 import { findBogusContainerIndices } from '../../shared/utils/regionOwnership';
@@ -1404,15 +1405,19 @@ export class OcrManager {
   async processImage(
     imageBuffer: ArrayBuffer,
     tier: OcrTier = 'v6-small',
-    context?: { sourceLang?: string; pageWidth?: number; pageHeight?: number; sfxPolicy?: SfxPolicyId; handled?: { x: number; y: number; w: number; h: number }[]; across?: number },
+    context?: { sourceLang?: string; pageWidth?: number; pageHeight?: number; sfxPolicy?: SfxPolicyId; handled?: { x: number; y: number; w: number; h: number }[]; across?: number; everyLine?: boolean },
     onInitialization?: InitializationLifecycleCallback,
     options?: { partitionLines?: (lines: PreparedPageLine[]) => Promise<number[]> },
   ): Promise<OcrResult> {
     const { engine, release } = await this.acquireEngine(tier, onInitialization);
     try {
-      const whole = withoutHandledLines(await engine.recognize(imageBuffer), context?.handled);
+      const whole = withoutHandledLines(await engine.recognize(imageBuffer, context?.sourceLang, context?.everyLine), context?.handled);
       const rawResult = withoutCutLines(whole, sharedPixelsOfFile(imageBuffer));
-      return onlyAcross(await this.mergeTextBlocks(rawResult, context, options), context?.across);
+      const merged = await this.mergeTextBlocks(rawResult, context, options);
+      if (context?.across === undefined) return merged;
+      const pixels = sharedPixelsOfFile(imageBuffer);
+      const balloons = (pixels && koharuLayout.peek(pixels)?.detections || []).filter((found) => found.label === 'bubble').map((found) => found.box);
+      return onlyAcross(merged, context.across, balloons);
     } finally {
       release();
     }

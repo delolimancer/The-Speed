@@ -1,4 +1,4 @@
-import { ocrRegistry, resolveOcrTier } from '../engines/ocr/ocrRegistry';
+import { KOREAN_READER, ocrRegistry, resolveOcrTier } from '../engines/ocr/ocrRegistry';
 import { deleteCachedOnnxAsset, downloadOnnxAsset, readCachedOnnxAsset } from './OnnxModelCache';
 
 /**
@@ -96,7 +96,8 @@ export class OcrCacheManager {
     if (typeof caches === 'undefined') return 0;
     const entry = ocrRegistry[resolveOcrTier(modelId)];
     if (!entry) throw new Error(`Unknown OCR model: ${modelId}`);
-    const urls = [entry.detectionUrl, entry.recognitionUrl, entry.charactersDictionaryUrl];
+    // The Korean model belongs to whichever tier met a Korean page; it is fetched again when needed.
+    const urls = [entry.detectionUrl, entry.recognitionUrl, entry.charactersDictionaryUrl, ...Object.values(KOREAN_READER)];
     return (await Promise.all(urls.map((url) => deleteCachedOnnxAsset(this.CACHE_NAME, url))))
       .filter(Boolean).length;
   }

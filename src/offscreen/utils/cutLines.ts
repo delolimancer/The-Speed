@@ -118,10 +118,19 @@ export function withoutHandledLines(result: OcrResult, handled: readonly Box[] |
   return { ...pickBlocks(result, kept), detectionScores };
 }
 
-/** Of the joined ends of two pictures, only the speeches across the cut: each picture translates its own. */
-export function onlyAcross(result: OcrResult, cut: number | undefined): OcrResult {
+/**
+ * Of the joined ends of two pictures, only the speeches across the cut: each picture translates its own.
+ *
+ * Two speeches can share one balloon, or two that touch. The one across the cut is laid out for the whole balloon, so the
+ * other one has to be laid out with it.
+ *
+ * @param balloons - Balloons of the joined picture.
+ */
+export function onlyAcross(result: OcrResult, cut: number | undefined, balloons: readonly Box[] = []): OcrResult {
   if (cut === undefined) return result;
-  const kept = result.boxes.flatMap((box, i) => (isAcross(box, cut) ? [i] : []));
+  const shared = balloons.filter((balloon) => isAcross(balloon, cut));
+  const kept = result.boxes.flatMap((box, i) =>
+    (isAcross(box, cut) || shared.some((balloon) => holds(balloon, box.x + box.w / 2, box.y + box.h / 2)) ? [i] : []));
   const boxes = kept.map((i) => result.boxes[i]);
   return {
     ...pickBlocks(result, kept),

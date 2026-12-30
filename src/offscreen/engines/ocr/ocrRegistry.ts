@@ -105,6 +105,12 @@ export const ocrRegistry: Record<string, OcrModelRegistryEntry> = {
   }
 };
 
+/** Reads Hangul, which no other model here knows. Fetched when the first Korean page is met (13 MB). */
+export const KOREAN_READER = {
+  recognitionUrl: `${MODEL_BASE_URL}/recognition/multi/korean/v5/korean_PP-OCRv5_mobile_rec_infer.onnx`,
+  charactersDictionaryUrl: `${DICT_BASE_URL}/recognition/multi/korean/v5/ppocrv5_korean_dict.txt`,
+} as const;
+
 /**
  * Resolves an OCR tier identifier to a canonical registry key.
  * Maps legacy identifiers (such as 'paddle-dbnet') to the default 'v6-small'.

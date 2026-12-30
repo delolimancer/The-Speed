@@ -112,9 +112,11 @@ export interface IOcrEngine {
    * Process an image buffer and extract text bounding boxes and strings.
    * 
    * @param imageBuffer - The raw ArrayBuffer of the image.
+   * @param sourceLang - The language the reader chose; undefined when it is to be found out.
+   * @param everyLine - Keep lines too that look like lettering of the drawing rather than speech.
    * @returns A promise that resolves to the OCR result containing texts and boxes.
    */
-  recognize(imageBuffer: ArrayBuffer): Promise<OcrResult>;
+  recognize(imageBuffer: ArrayBuffer, sourceLang?: string, everyLine?: boolean): Promise<OcrResult>;
 
   /**
    * Free up memory / WebGPU buffers when the engine is no longer needed.

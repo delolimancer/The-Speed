@@ -478,7 +478,7 @@ export class OneOcrEngine implements IOcrEngine {
     return found;
   }
 
-  async recognize(imageBuffer: ArrayBuffer): Promise<OcrResult> {
+  async recognize(imageBuffer: ArrayBuffer, _sourceLang?: string, everyLine = false): Promise<OcrResult> {
     const t = performance.now();
     let layout: KoharuLayoutResult | null = null;
     // Native engine: the layout comes about 70 ms before the text; the balloons are worked out meanwhile.
@@ -604,7 +604,7 @@ export class OneOcrEngine implements IOcrEngine {
       if (!text) continue;
       const polygon = imageFrameQuad(line.box);
       const box = boundingBox(polygon);
-      if (keepRegions.length > 0 && regionOf(box, keepRegions) < 0) {
+      if (!everyLine && keepRegions.length > 0 && regionOf(box, keepRegions) < 0) {
         dropped++;
         droppedLines.push(`"${text}" ${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.w)}x${Math.round(box.h)}`);
         continue;
